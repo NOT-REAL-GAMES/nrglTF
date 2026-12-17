@@ -380,6 +380,81 @@ NRGLTF_API nrgltf_result nrgltf_runtime_choose(nrgltf_runtime* runtime, int opti
 NRGLTF_API void nrgltf_runtime_set_locale(nrgltf_runtime* runtime, size_t locale);
 
 /*
+ * Linked assets and shared values (NRG_interactivity_scene).
+ *
+ * A game is usually more than one asset. An asset lists the others it can lead to; its graph asks
+ * the host to prepare one and to switch to it. The runtime opens no files itself. After a switch
+ * the graph has ended: the host loads the linked asset, creates a runtime for it, hands over the
+ * shared values with nrgltf_runtime_adopt_shared, and destroys the old runtime.
+ */
+
+/** The number of linked assets the asset lists. */
+NRGLTF_API size_t nrgltf_asset_linked_asset_count(const nrgltf_asset* asset);
+
+/**
+ * The relative URI of a linked asset, to resolve against the asset that lists it. NULL when out
+ * of range, and also when the entry's URI is missing, absolute or has a scheme; the runtime
+ * refuses to load or switch to such an entry.
+ */
+NRGLTF_API const char* nrgltf_asset_linked_asset_uri(const nrgltf_asset* asset, size_t linked_asset);
+
+/** The display name of a linked asset, or NULL when it has none or is out of range. */
+NRGLTF_API const char* nrgltf_asset_linked_asset_name(const nrgltf_asset* asset, size_t linked_asset);
+
+/**
+ * The functions a host gives the runtime to move between assets. They are called during
+ * nrgltf_runtime_tick and must not tick or destroy the runtime.
+ *
+ * load_asset: start preparing the linked asset, and answer with nrgltf_runtime_asset_loaded, from
+ * inside the call or any time later. May be NULL when the host loads as part of switching; then
+ * scene/load takes its `err` flow and scene/switch calls switch_asset straight away.
+ *
+ * switch_asset: the graph has ended and the linked asset is to take its place. When this is NULL,
+ * scene/switch takes its `err` flow.
+ */
+typedef struct nrgltf_scene_callbacks {
+    void* user;
+    void (*load_asset)(void* user, size_t linked_asset);
+    void (*switch_asset)(void* user, size_t linked_asset);
+} nrgltf_scene_callbacks;
+
+/** Sets the functions that move between assets. The struct is copied. NULL removes them. */
+NRGLTF_API void nrgltf_runtime_set_scene_callbacks(nrgltf_runtime* runtime, const nrgltf_scene_callbacks* callbacks);
+
+/**
+ * Tells the graph that a linked asset is ready, or that preparing it failed. Nodes waiting for it
+ * continue on the next tick. A host may also report an asset it prepared without being asked.
+ */
+NRGLTF_API nrgltf_result nrgltf_runtime_asset_loaded(nrgltf_runtime* runtime, size_t linked_asset, bool success);
+
+/**
+ * The linked asset the graph switched to, or -1 while it is still running. Once this is not -1,
+ * ticking does nothing; a host that prefers polling to the switch_asset callback checks it after
+ * each tick.
+ */
+NRGLTF_API int nrgltf_runtime_switch_target(const nrgltf_runtime* runtime);
+
+/**
+ * Reads a shared value the asset declares, by name. Fails with NRGLTF_ERROR_INVALID_ARGUMENT when
+ * the asset declares no usable value of that name.
+ */
+NRGLTF_API nrgltf_result nrgltf_runtime_get_shared(const nrgltf_runtime* runtime, const char* name, nrgltf_value* value);
+
+/**
+ * Writes a shared value the asset declares, for example when restoring a saved game. The type of
+ * `value` must be the declared one.
+ */
+NRGLTF_API nrgltf_result nrgltf_runtime_set_shared(nrgltf_runtime* runtime, const char* name, const nrgltf_value* value);
+
+/**
+ * Hands the shared values of one runtime to another: every value `from` holds, including those it
+ * carried over from earlier assets, replaces the initial value in `runtime` where name and type
+ * match, and is kept for later assets where they do not. Call it before the first tick of
+ * `runtime`.
+ */
+NRGLTF_API nrgltf_result nrgltf_runtime_adopt_shared(nrgltf_runtime* runtime, const nrgltf_runtime* from);
+
+/*
  * The operations this version of the library knows the sockets of.
  */
 

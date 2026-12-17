@@ -22,7 +22,7 @@ the scene through the glTF Object Model (nodes, materials, lights, cameras, morp
 | Sending events into a graph from the host | Done: `nrgltf_runtime_send_event`. |
 | `NRG_interactivity_input` | Runs. The host lists the asset's input actions, binds them, and reports their state with `nrgltf_runtime_set_input`; pressed and released events and `input/get` work. |
 | `NRG_interactivity_ui` | Runs. The host reads the string table and speakers, presents lines, choices and prompts through `nrgltf_runtime_set_ui_callbacks`, and answers with `nrgltf_runtime_dismiss_line` and `nrgltf_runtime_choose`; the runtime keeps the time limits. |
-| `NRG_interactivity_scene` | Read as declared operations; not run |
+| `NRG_interactivity_scene` | Runs. The host lists the linked assets, prepares and switches to them through `nrgltf_runtime_set_scene_callbacks`, and carries shared values to the next asset's runtime with `nrgltf_runtime_adopt_shared`. The runtime opens no files itself. |
 | WebAssembly build | Not started |
 
 ## Building

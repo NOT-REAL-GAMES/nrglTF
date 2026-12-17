@@ -3,7 +3,9 @@
 
 #include <simdjson.h>
 
+#include <cmath>
 #include <cstdint>
+#include <iterator>
 
 namespace nrgltf {
 
@@ -69,6 +71,68 @@ UiData read_ui(std::string_view gltf_json) {
         }
     }
     return ui;
+}
+
+LinkData read_links(std::string_view gltf_json) {
+    LinkData links;
+    simdjson::dom::parser parser;
+    simdjson::dom::element root, extension;
+    if (parser.parse(simdjson::padded_string(gltf_json)).get(root) != simdjson::SUCCESS) { return links; }
+    if (root.at_pointer("/extensions/NRG_interactivity_scene").get(extension) != simdjson::SUCCESS || !extension.is_object()) { return links; }
+    simdjson::dom::array list;
+    if (extension["assets"].get(list) == simdjson::SUCCESS) {
+        for (const simdjson::dom::element entry : list) {
+            LinkData::Asset asset;
+            std::string_view text;
+            if (entry["uri"].get(text) == simdjson::SUCCESS) { asset.uri = text; }
+            if (entry["name"].get(text) == simdjson::SUCCESS) { asset.name = text; }
+            // relative only: no scheme, no authority, not rooted
+            const std::string_view first = std::string_view(asset.uri).substr(0, asset.uri.find('/'));
+            asset.usable = !asset.uri.empty() && asset.uri.front() != '/' && asset.uri.front() != '\\' && first.find(':') == std::string_view::npos;
+            links.assets.push_back(std::move(asset));
+        }
+    }
+    if (extension["shared"].get(list) == simdjson::SUCCESS) {
+        for (const simdjson::dom::element entry : list) {
+            LinkData::Shared shared;
+            std::string_view text;
+            if (entry["name"].get(text) == simdjson::SUCCESS) { shared.name = text; }
+            if (entry["signature"].get(text) == simdjson::SUCCESS) {
+                // every signature but ref, in the order of TypeKind
+                static constexpr std::string_view kSignatures[] = {"bool", "int", "float", "float2", "float3", "float4", "float2x2", "float3x3", "float4x4"};
+                for (std::size_t kind = 0; kind < std::size(kSignatures); ++kind) {
+                    if (kSignatures[kind] == text) { shared.kind = static_cast<TypeKind>(kind); }
+                }
+            }
+            if (shared.name.empty()) { shared.kind = TypeKind::Custom; }
+            if (shared.kind != TypeKind::Custom) {
+                shared.initial = Value::default_of(shared.kind);
+                // an initial value with the wrong number of components, or a non-number in it, is not applied
+                simdjson::dom::array given;
+                if (entry["value"].get(given) == simdjson::SUCCESS && given.size() == component_count(shared.kind)) {
+                    Value value = shared.initial;
+                    bool usable = true;
+                    std::size_t index = 0;
+                    for (const simdjson::dom::element item : given) {
+                        double number = 0;
+                        bool flag = false;
+                        if (shared.kind == TypeKind::Bool) {
+                            if (item.get(flag) == simdjson::SUCCESS) { value.n[index] = flag ? 1.0 : 0.0; } else { usable = false; }
+                        } else if (item.get(number) == simdjson::SUCCESS) {
+                            value.n[index] = number;
+                            if (shared.kind == TypeKind::Int && !(number >= -2147483648.0 && number <= 2147483647.0 && number == std::trunc(number))) { usable = false; }
+                        } else {
+                            usable = false;
+                        }
+                        ++index;
+                    }
+                    if (usable) { shared.initial = std::move(value); }
+                }
+            }
+            links.shared.push_back(std::move(shared));
+        }
+    }
+    return links;
 }
 
 }  // namespace nrgltf

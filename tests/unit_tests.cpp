@@ -526,6 +526,90 @@ void test_ui() {
     CHECK(log == std::vector<std::string>({"err"}) && shown.empty());
 }
 
+void test_linked_assets() {
+    const std::string asset = R"({"extensions":{"NRG_interactivity_scene":{
+        "assets":[{"uri":"rooms/b.glb","name":"B"},{"uri":"https://example.com/c.glb"},{"uri":"/abs.glb"},{}],
+        "shared":[{"name":"visits","signature":"int","value":[2]},{"name":"where","signature":"ref"},{"name":"flag","signature":"bool"},
+                  {"name":"spot","signature":"float2","value":[1]}]}}})";
+    const nrgltf::LinkData links = nrgltf::read_links(asset);
+    CHECK(links.assets.size() == 4 && links.assets[0].usable && links.assets[0].name == "B" && !links.assets[1].usable && !links.assets[2].usable && !links.assets[3].usable);
+    CHECK(links.shared.size() == 4 && links.shared[0].kind == nrgltf::TypeKind::Int && links.shared[0].initial.as_int() == 2);
+    CHECK(links.shared[1].kind == nrgltf::TypeKind::Custom && links.shared[2].kind == nrgltf::TypeKind::Bool && !links.shared[2].initial.as_bool());
+    // an initial value of the wrong size is not applied
+    CHECK(links.shared[3].kind == nrgltf::TypeKind::Float2 && std::isnan(links.shared[3].initial.n[0]));
+    CHECK(nrgltf::read_links("{}").assets.empty());
+
+    // on start: count a visit, preload asset 0, log, then switch to it
+    const std::string ext = R"("extension":"NRG_interactivity_scene",)";
+    const nrgltf::Graph model = nrgltf::read_interactivity(graph(R"("types":[{"signature":"bool"},{"signature":"int"}],
+        "declarations":[{"op":"event/onStart"},
+            {"op":"scene/load",)" + ext + R"("inputValueSockets":{"asset":{"type":1}}},
+            {"op":"scene/switch",)" + ext + R"("inputValueSockets":{"asset":{"type":1}}},
+            {"op":"scene/getShared",)" + ext + R"("outputValueSockets":{"value":{"type":1}}},
+            {"op":"scene/setShared",)" + ext + R"("inputValueSockets":{"value":{"type":1}}},
+            {"op":"debug/log"},{"op":"math/add"},{"op":"pointer/get"},{"op":"pointer/set"}],
+        "nodes":[{"declaration":3,"configuration":{"shared":{"value":[0]}}},
+            {"declaration":6,"values":{"a":{"node":0,"socket":"value"},"b":{"type":1,"value":[1]}}},
+            {"declaration":7,"configuration":{"pointer":{"value":["/extensions/NRG_interactivity_scene/assets/0/loaded"]},"type":{"value":[0]}}},
+            {"declaration":7,"configuration":{"pointer":{"value":["/extensions/NRG_interactivity_scene/shared/2/value"]},"type":{"value":[0]}}},
+            {"declaration":0,"flows":{"out":{"node":5}}},
+            {"declaration":4,"configuration":{"shared":{"value":[0]}},"values":{"value":{"node":1,"socket":"value"}},"flows":{"out":{"node":6}}},
+            {"declaration":8,"configuration":{"pointer":{"value":["/extensions/NRG_interactivity_scene/shared/2/value"]},"type":{"value":[0]}},
+             "values":{"value":{"type":0,"value":[true]}},"flows":{"out":{"node":7},"err":{"node":10}}},
+            {"declaration":1,"values":{"asset":{"type":1,"value":[0]}},"flows":{"done":{"node":8},"err":{"node":10}}},
+            {"declaration":5,"configuration":{"message":{"value":["loaded {l}, visits {v}, flag {m}"]}},
+             "values":{"l":{"node":2,"socket":"value"},"v":{"node":0,"socket":"value"},"m":{"node":3,"socket":"value"}},"flows":{"out":{"node":9}}},
+            {"declaration":2,"values":{"asset":{"type":1,"value":[0]}},"flows":{"err":{"node":10}}},
+            {"declaration":5,"configuration":{"message":{"value":["err"]}}}])"));
+
+    std::vector<std::string> asked, log;
+    nrgltf::SceneHost host;
+    host.load_asset = [&](int index) { asked.push_back(std::format("load {}", index)); };
+    host.switch_asset = [&](int index) { asked.push_back(std::format("switch {}", index)); };
+    nrgltf::SharedValues session;
+    const auto play = [&] {
+        asked.clear();
+        log.clear();
+        auto runtime = std::make_unique<nrgltf::Runtime>(model, nullptr, std::span<const nrgltf::Animation>(), nullptr, &links, &session);
+        runtime->scene_host = &host;
+        runtime->on_log = [&](int, std::string_view message) { log.emplace_back(message); };
+        return runtime;
+    };
+
+    auto runtime = play();
+    CHECK(runtime->shared_value("visits")->as_int() == 2 && !runtime->shared_value("where") && !runtime->shared_value("nope"));
+    runtime->tick(0);
+    CHECK(asked == std::vector<std::string>({"load 0"}) && log.empty() && runtime->switched_to() == -1);
+    runtime->tick(1);
+    CHECK(log.empty() && !runtime->asset_loaded(9, true) && runtime->asset_loaded(0, true));
+    runtime->tick(0.1);
+    // the flag was written through its pointer, the count through the operations
+    CHECK(log == std::vector<std::string>({"loaded true, visits 3, flag true"}));
+    CHECK(asked.size() == 2 && asked[1] == "switch 0" && runtime->switched_to() == 0);
+    runtime->tick(1);
+    CHECK(log.size() == 1 && asked.size() == 2);
+
+    // the next graph of the session finds the count where the last one left it; here loading fails
+    runtime = play();
+    CHECK(runtime->shared_value("visits")->as_int() == 3);
+    CHECK(!runtime->set_shared_value("visits", nrgltf::Value::of_bool(true)) && runtime->set_shared_value("visits", nrgltf::Value::of_int(10)));
+    runtime->tick(0);
+    CHECK(runtime->asset_loaded(0, false));
+    runtime->tick(0.1);
+    CHECK(log == std::vector<std::string>({"err"}) && runtime->switched_to() == -1 && runtime->shared_value("visits")->as_int() == 11);
+
+    // a host that answers from inside the call, and one that cannot load at all
+    host.load_asset = [&](int index) { runtime->asset_loaded(index, true); };
+    runtime = play();
+    runtime->tick(0);
+    runtime->tick(0.1);
+    CHECK(log.size() == 1 && log[0].starts_with("loaded true, visits 12") && asked == std::vector<std::string>({"switch 0"}));
+    host.load_asset = nullptr;
+    runtime = play();
+    runtime->tick(0);
+    CHECK(log == std::vector<std::string>({"err"}) && asked.empty());
+}
+
 int main() {
     test_templates();
     test_operations();
@@ -542,6 +626,7 @@ int main() {
     test_animation_playback();
     test_input();
     test_ui();
+    test_linked_assets();
     if (failures == 0) { std::printf("all unit tests passed\n"); }
     return failures == 0 ? 0 : 1;
 }

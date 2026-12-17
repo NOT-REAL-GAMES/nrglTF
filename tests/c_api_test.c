@@ -270,6 +270,70 @@ static void test_dialogue(void) {
     nrgltf_asset_destroy(asset);
 }
 
+/* Asset A notes where the player leaves through, then switches to its first linked asset. */
+static const char kLinked[] =
+    "{\"extensions\":{\"NRG_interactivity_scene\":{\"assets\":[{\"uri\":\"harbor.glb\",\"name\":\"Harbor\"},{\"uri\":\"file:///etc/passwd\"}],"
+    "\"shared\":[{\"name\":\"entrance\",\"signature\":\"int\",\"value\":[1]}]},"
+    "\"KHR_interactivity\":{\"graphs\":[{\"types\":[{\"signature\":\"int\"}],"
+    "\"declarations\":[{\"op\":\"event/onStart\"},"
+    "{\"op\":\"scene/setShared\",\"extension\":\"NRG_interactivity_scene\",\"inputValueSockets\":{\"value\":{\"type\":0}}},"
+    "{\"op\":\"scene/switch\",\"extension\":\"NRG_interactivity_scene\",\"inputValueSockets\":{\"asset\":{\"type\":0}}}],"
+    "\"nodes\":["
+    "{\"declaration\":0,\"flows\":{\"out\":{\"node\":1}}},"
+    "{\"declaration\":1,\"configuration\":{\"shared\":{\"value\":[0]}},\"values\":{\"value\":{\"type\":0,\"value\":[5]}},\"flows\":{\"out\":{\"node\":2}}},"
+    "{\"declaration\":2,\"values\":{\"asset\":{\"type\":0,\"value\":[0]}}}"
+    "]}]}}}";
+
+static int switched_to = -1;
+static void on_switch(void* user, size_t linked_asset) { (void)user; switched_to = (int)linked_asset; }
+
+static void test_linked_assets(void) {
+    nrgltf_asset* asset = NULL;
+    nrgltf_runtime* first = NULL;
+    nrgltf_runtime* second = NULL;
+    nrgltf_scene_callbacks callbacks;
+    nrgltf_value value;
+
+    CHECK(nrgltf_asset_load_memory(kLinked, sizeof kLinked - 1, &asset) == NRGLTF_SUCCESS);
+    if (nrgltf_asset_interactivity_status(asset) != NRGLTF_INTERACTIVITY_VALID) { printf("%s\n", nrgltf_asset_interactivity_error(asset)); }
+    CHECK(nrgltf_asset_linked_asset_count(asset) == 2);
+    CHECK(strcmp(nrgltf_asset_linked_asset_uri(asset, 0), "harbor.glb") == 0 && strcmp(nrgltf_asset_linked_asset_name(asset, 0), "Harbor") == 0);
+    /* a URI with a scheme is not handed out */
+    CHECK(nrgltf_asset_linked_asset_uri(asset, 1) == NULL && nrgltf_asset_linked_asset_name(asset, 1) == NULL && nrgltf_asset_linked_asset_uri(asset, 2) == NULL);
+
+    CHECK(nrgltf_runtime_create(asset, &first) == NRGLTF_SUCCESS);
+    memset(&callbacks, 0, sizeof callbacks);
+    callbacks.switch_asset = on_switch;
+    nrgltf_runtime_set_scene_callbacks(first, &callbacks);
+    CHECK(nrgltf_runtime_get_shared(first, "entrance", &value) == NRGLTF_SUCCESS && value.type == NRGLTF_TYPE_INT && value.numbers[0] == 1);
+    CHECK(nrgltf_runtime_get_shared(first, "nope", &value) == NRGLTF_ERROR_INVALID_ARGUMENT);
+    CHECK(nrgltf_runtime_switch_target(first) == -1);
+
+    /* the host loads as part of switching, so the switch happens in the tick that asks for it */
+    CHECK(nrgltf_runtime_tick(first, 0) == NRGLTF_SUCCESS);
+    CHECK(switched_to == 0 && nrgltf_runtime_switch_target(first) == 0);
+    CHECK(nrgltf_runtime_asset_loaded(first, 7, true) == NRGLTF_ERROR_INVALID_ARGUMENT);
+
+    /* the runtime of the next asset starts from its own initial value until it adopts the session's */
+    CHECK(nrgltf_runtime_create(asset, &second) == NRGLTF_SUCCESS);
+    CHECK(nrgltf_runtime_get_shared(second, "entrance", &value) == NRGLTF_SUCCESS && value.numbers[0] == 1);
+    CHECK(nrgltf_runtime_adopt_shared(second, first) == NRGLTF_SUCCESS);
+    CHECK(nrgltf_runtime_get_shared(second, "entrance", &value) == NRGLTF_SUCCESS && value.numbers[0] == 5);
+    nrgltf_runtime_destroy(first);
+
+    /* restoring a saved game: the type has to be the declared one */
+    memset(&value, 0, sizeof value);
+    value.type = NRGLTF_TYPE_FLOAT;
+    value.numbers[0] = 2;
+    CHECK(nrgltf_runtime_set_shared(second, "entrance", &value) == NRGLTF_ERROR_INVALID_ARGUMENT);
+    value.type = NRGLTF_TYPE_INT;
+    CHECK(nrgltf_runtime_set_shared(second, "entrance", &value) == NRGLTF_SUCCESS);
+    CHECK(nrgltf_runtime_get_shared(second, "entrance", &value) == NRGLTF_SUCCESS && value.numbers[0] == 2);
+
+    nrgltf_runtime_destroy(second);
+    nrgltf_asset_destroy(asset);
+}
+
 int main(void) {
     nrgltf_asset* asset = NULL;
 
@@ -309,6 +373,7 @@ int main(void) {
     test_runtime();
     test_host_input();
     test_dialogue();
+    test_linked_assets();
 
     if (failures == 0) { printf("C API test passed\n"); }
     return failures == 0 ? 0 : 1;

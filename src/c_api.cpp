@@ -7,6 +7,7 @@
 #include "runtime.hpp"
 #include "scene.hpp"
 
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -29,15 +30,21 @@ struct nrgltf_asset {
     std::vector<nrgltf::Animation> animations;
     std::vector<nrgltf::InputAction> input_actions;
     nrgltf::UiData ui;
+    nrgltf::LinkData links;
 };
 
 struct nrgltf_runtime {
-    explicit nrgltf_runtime(const nrgltf_asset& asset) : objects(asset.scene), runtime(asset.graph, &objects, asset.animations, &asset.ui), locale_count(asset.ui.locales.size()) {}
+    explicit nrgltf_runtime(const nrgltf_asset& asset)
+        : objects(asset.scene), runtime(asset.graph, &objects, asset.animations, &asset.ui, &asset.links, &shared), locale_count(asset.ui.locales.size()) {}
     nrgltf::Scene objects;
+    /** Every shared value of the session so far; declared before the runtime, which fills in its initial values. */
+    nrgltf::SharedValues shared;
     nrgltf::Runtime runtime;
     std::size_t locale_count;
     nrgltf::UiHost ui_host;
     nrgltf_ui_callbacks ui_callbacks{};
+    nrgltf::SceneHost scene_host;
+    nrgltf_scene_callbacks scene_callbacks{};
     nrgltf_event_callback event_callback = nullptr;
     void* event_user = nullptr;
     nrgltf_log_callback log_callback = nullptr;
@@ -96,6 +103,7 @@ nrgltf_result load_asset(const void* data, size_t size, nrgltf_asset** asset, co
             loaded->scene = nrgltf::read_scene(json);
             loaded->input_actions = nrgltf::read_input_actions(json);
             loaded->ui = nrgltf::read_ui(json);
+            loaded->links = nrgltf::read_links(json);
             loaded->animations = nrgltf::read_animations(json, nrgltf::glb_binary_of(bytes), load_buffer);
         } catch (const std::invalid_argument&) {
             return NRGLTF_ERROR_NOT_GLTF;
@@ -482,6 +490,90 @@ const char* nrgltf_operation_name(size_t index) {
 const char* nrgltf_operation_extension(size_t index) {
     if (index >= nrgltf::operations().size() || nrgltf::operations()[index].extension.empty()) { return nullptr; }
     return nrgltf::operations()[index].extension.data();
+}
+
+size_t nrgltf_asset_linked_asset_count(const nrgltf_asset* asset) { return asset != nullptr ? asset->links.assets.size() : 0; }
+
+const char* nrgltf_asset_linked_asset_uri(const nrgltf_asset* asset, size_t linked_asset) {
+    if (asset == nullptr || linked_asset >= asset->links.assets.size() || !asset->links.assets[linked_asset].usable) { return nullptr; }
+    return asset->links.assets[linked_asset].uri.c_str();
+}
+
+const char* nrgltf_asset_linked_asset_name(const nrgltf_asset* asset, size_t linked_asset) {
+    if (asset == nullptr || linked_asset >= asset->links.assets.size() || asset->links.assets[linked_asset].name.empty()) { return nullptr; }
+    return asset->links.assets[linked_asset].name.c_str();
+}
+
+void nrgltf_runtime_set_scene_callbacks(nrgltf_runtime* runtime, const nrgltf_scene_callbacks* callbacks) {
+    if (runtime == nullptr) { return; }
+    runtime->scene_callbacks = callbacks != nullptr ? *callbacks : nrgltf_scene_callbacks{};
+    nrgltf_runtime* self = runtime;
+    nrgltf::SceneHost host;
+    if (runtime->scene_callbacks.load_asset != nullptr) {
+        host.load_asset = [self](int asset) { self->scene_callbacks.load_asset(self->scene_callbacks.user, static_cast<size_t>(asset)); };
+    }
+    if (runtime->scene_callbacks.switch_asset != nullptr) {
+        host.switch_asset = [self](int asset) { self->scene_callbacks.switch_asset(self->scene_callbacks.user, static_cast<size_t>(asset)); };
+    }
+    runtime->scene_host = std::move(host);
+    runtime->runtime.scene_host = callbacks != nullptr ? &runtime->scene_host : nullptr;
+}
+
+nrgltf_result nrgltf_runtime_asset_loaded(nrgltf_runtime* runtime, size_t linked_asset, bool success) {
+    if (runtime == nullptr || linked_asset > 0x7fffffff) { return NRGLTF_ERROR_INVALID_ARGUMENT; }
+    try {
+        return runtime->runtime.asset_loaded(static_cast<int>(linked_asset), success) ? NRGLTF_SUCCESS : NRGLTF_ERROR_INVALID_ARGUMENT;
+    } catch (const std::bad_alloc&) {
+        return NRGLTF_ERROR_OUT_OF_MEMORY;
+    } catch (...) {
+        return NRGLTF_ERROR_INTERNAL;
+    }
+}
+
+int nrgltf_runtime_switch_target(const nrgltf_runtime* runtime) { return runtime != nullptr ? runtime->runtime.switched_to() : -1; }
+
+nrgltf_result nrgltf_runtime_get_shared(const nrgltf_runtime* runtime, const char* name, nrgltf_value* value) {
+    if (runtime == nullptr || name == nullptr || value == nullptr) { return NRGLTF_ERROR_INVALID_ARGUMENT; }
+    const nrgltf::Value* found = runtime->runtime.shared_value(name);
+    if (found == nullptr) { return NRGLTF_ERROR_INVALID_ARGUMENT; }
+    *value = to_c(*found);
+    return NRGLTF_SUCCESS;
+}
+
+nrgltf_result nrgltf_runtime_set_shared(nrgltf_runtime* runtime, const char* name, const nrgltf_value* value) {
+    if (runtime == nullptr || name == nullptr || value == nullptr || value->type < NRGLTF_TYPE_BOOL || value->type >= NRGLTF_TYPE_REF) {
+        return NRGLTF_ERROR_INVALID_ARGUMENT;
+    }
+    try {
+        nrgltf::Value converted;
+        converted.kind = static_cast<nrgltf::TypeKind>(value->type);
+        const std::size_t count = nrgltf::component_count(converted.kind);
+        for (std::size_t c = 0; c < count; ++c) { converted.n[c] = value->numbers[c]; }
+        // keep what a graph could have written: a bool is 0 or 1, an int a whole number within 32 bits
+        if (converted.kind == nrgltf::TypeKind::Bool) { converted.n[0] = converted.n[0] != 0.0 ? 1.0 : 0.0; }
+        if (converted.kind == nrgltf::TypeKind::Int
+            && !(converted.n[0] >= -2147483648.0 && converted.n[0] <= 2147483647.0 && converted.n[0] == std::trunc(converted.n[0]))) {
+            return NRGLTF_ERROR_INVALID_ARGUMENT;
+        }
+        return runtime->runtime.set_shared_value(name, converted) ? NRGLTF_SUCCESS : NRGLTF_ERROR_INVALID_ARGUMENT;
+    } catch (const std::bad_alloc&) {
+        return NRGLTF_ERROR_OUT_OF_MEMORY;
+    } catch (...) {
+        return NRGLTF_ERROR_INTERNAL;
+    }
+}
+
+nrgltf_result nrgltf_runtime_adopt_shared(nrgltf_runtime* runtime, const nrgltf_runtime* from) {
+    if (runtime == nullptr || from == nullptr) { return NRGLTF_ERROR_INVALID_ARGUMENT; }
+    if (runtime == from) { return NRGLTF_SUCCESS; }
+    try {
+        for (const auto& [key, value] : from->shared) { runtime->shared[key] = value; }
+        return NRGLTF_SUCCESS;
+    } catch (const std::bad_alloc&) {
+        return NRGLTF_ERROR_OUT_OF_MEMORY;
+    } catch (...) {
+        return NRGLTF_ERROR_INTERNAL;
+    }
 }
 
 }  // extern "C"
