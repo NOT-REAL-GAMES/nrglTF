@@ -23,6 +23,7 @@ FetchContent_MakeAvailable(simdjson)
 set(BUILD_SHARED_LIBS ${nrgltf_build_shared_libs})
 
 add_library(nrgltf
+    src/animation.cpp
     src/c_api.cpp
     src/container.cpp
     src/graph.cpp

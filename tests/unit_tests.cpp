@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "animation.hpp"
 #include "graph.hpp"
 #include "math_ops.hpp"
 #include "runtime.hpp"
@@ -286,6 +287,62 @@ void test_runtime() {
     CHECK(log == std::vector<std::string>({"x=1"}));
 }
 
+/** One animation that moves node 0 from x = 0 to x = 2 over one second, with its data in a data URI. */
+const std::string kAnimated = R"({"nodes":[{}],"buffers":[{"byteLength":32,"uri":"data:application/octet-stream;base64,AAAAAAAAgD8AAAAAAAAAAAAAAAAAAABAAAAAAAAAAAA="}],
+    "bufferViews":[{"buffer":0,"byteLength":8},{"buffer":0,"byteOffset":8,"byteLength":24}],
+    "accessors":[{"bufferView":0,"componentType":5126,"count":2,"type":"SCALAR"},{"bufferView":1,"componentType":5126,"count":2,"type":"VEC3"}],
+    "animations":[{"channels":[{"sampler":0,"target":{"node":0,"path":"translation"}},{"sampler":0,"target":{"node":0,"path":"weights"}}],
+                   "samplers":[{"input":0,"output":1}]},
+                  {"channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}],"samplers":[{"input":0,"output":9}]}]})";
+
+void test_animation_data() {
+    const auto animations = nrgltf::read_animations(kAnimated, {});
+    CHECK(animations.size() == 2);
+    // the weights channel is left out, and so is the channel whose accessor does not exist
+    CHECK(animations[0].channels.size() == 1 && animations[1].channels.empty());
+    CHECK(animations[0].min_time == 0 && animations[0].max_time == 1 && std::isnan(animations[1].max_time));
+    double value[3] = {};
+    animations[0].channels[0].sample(0.25, value);
+    CHECK(value[0] == 0.5 && value[1] == 0);
+    animations[0].channels[0].sample(-1, value);
+    CHECK(value[0] == 0);
+    animations[0].channels[0].sample(7, value);
+    CHECK(value[0] == 2);
+
+    // an accessor that reaches past its buffer is refused, not read
+    std::string truncated = kAnimated;
+    truncated.replace(truncated.find(R"("count":2,"type":"VEC3")"), 9, R"("count":3)");
+    CHECK(nrgltf::read_animations(truncated, {})[0].channels.empty());
+
+    // a buffer without a URI is the BIN chunk of a .glb
+    const std::string glb = std::string("glTF\x02\0\0\0\x24\0\0\0\x04\0\0\0JSON{}  \x08\0\0\0", 28) + std::string("BIN\0", 4) + "12345678";
+    CHECK(nrgltf::glb_binary_of(glb) == "12345678");
+    CHECK(nrgltf::glb_binary_of("{}").empty() && nrgltf::glb_binary_of(glb.substr(0, 30)).empty());
+}
+
+void test_animation_playback() {
+    const auto animations = nrgltf::read_animations(kAnimated, {});
+    nrgltf::Scene scene(nrgltf::read_scene_nodes(kAnimated));
+    // on start: play animation 0 from 0 to 1 at double speed; log when it is done
+    const nrgltf::Graph graph_model = nrgltf::read_interactivity(graph(kTypes + R"(,"declarations":[{"op":"event/onStart"},{"op":"animation/start"},{"op":"debug/log"},{"op":"pointer/get"}],"nodes":[
+        {"declaration":0,"flows":{"out":{"node":2}}},
+        {"declaration":3,"configuration":{"pointer":{"value":["/animations/0/extensions/KHR_interactivity/isPlaying"]},"type":{"value":[0]}}},
+        {"declaration":1,"values":{"animation":{"type":4,"value":["/animations/0"]},"startTime":{"type":2,"value":[0]},"endTime":{"type":2,"value":[1]},
+         "speed":{"type":2,"value":[2]}},"flows":{"done":{"node":3},"err":{"node":3}}},
+        {"declaration":2,"configuration":{"message":{"value":["done {p}"]}},"values":{"p":{"node":1,"socket":"value"}}}])"));
+    nrgltf::Runtime runtime(graph_model, &scene, animations);
+    std::vector<std::string> log;
+    runtime.on_log = [&](int, std::string_view message) { log.emplace_back(message); };
+    runtime.tick(0);
+    CHECK(scene.get("/nodes/0/translation")->n[0] == 0);
+    runtime.tick(0.25);
+    CHECK(scene.get("/nodes/0/translation")->n[0] == 1 && log.empty());
+    runtime.tick(0.5);
+    // it rests on its end pose, and `done` sees it stopped
+    CHECK(scene.get("/nodes/0/translation")->n[0] == 2);
+    CHECK(log == std::vector<std::string>({"done false"}));
+}
+
 int main() {
     test_templates();
     test_operations();
@@ -297,6 +354,8 @@ int main() {
     test_math();
     test_scene();
     test_runtime();
+    test_animation_data();
+    test_animation_playback();
     if (failures == 0) { std::printf("all unit tests passed\n"); }
     return failures == 0 ? 0 : 1;
 }
