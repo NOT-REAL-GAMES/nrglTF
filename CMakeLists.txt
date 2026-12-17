@@ -26,6 +26,7 @@ add_library(nrgltf
     src/animation.cpp
     src/c_api.cpp
     src/container.cpp
+    src/extensions.cpp
     src/graph.cpp
     src/math_ops.cpp
     src/operations.cpp

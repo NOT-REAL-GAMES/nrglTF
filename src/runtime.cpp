@@ -107,6 +107,13 @@ Runtime::Runtime(const Graph& graph, ObjectModel* objects, std::span<const Anima
         {"animation/start", Op::AnimationStart}, {"animation/stop", Op::AnimationStop}, {"animation/stopAt", Op::AnimationStopAt},
     };
 
+    if (objects_ != nullptr) {
+        if (const auto count = objects_->get("/extensions/NRG_interactivity_input/actions.length"); count && count->as_int() > 0) {
+            input_now_.resize(static_cast<std::size_t>(count->as_int()));
+            input_frame_ = input_now_;
+        }
+    }
+
     for (const Variable& variable : graph_.variables) {
         variables_.push_back(Value::from_literal(variable.initial, graph_.types[variable.initial.type]));
     }
@@ -118,7 +125,29 @@ Runtime::Runtime(const Graph& graph, ObjectModel* objects, std::span<const Anima
         NodeState& state = states_[index];
         for (const NodeOutput& output : node.outputs) { state.outputs.push_back(Value::default_of(output.kind)); }
 
-        // an operation of an extension is not run by this runtime; the specification makes it a no-op
+        if (declaration.extension == "NRG_interactivity_input") {
+            // an action that is missing, not a whole number or out of range leaves the node inert
+            const auto action = integer_cases(configuration(index, "action"));
+            const bool valid = action.size() == 1 && configuration(index, "action")->size() == 1 && action.front() >= 0
+                && static_cast<std::size_t>(action.front()) < input_now_.size();
+            state.counter = valid ? action.front() : -1;
+            if (declaration.op == "event/onInputPressed") { state.op = Op::InputPressed; }
+            else if (declaration.op == "event/onInputReleased") { state.op = Op::InputReleased; }
+            else if (declaration.op == "input/get") { state.op = Op::InputGet; }
+            if (state.op != Op::InputGet) {
+                set_output(index, "controllerIndex", Value::of_int(-1));
+                // each action has a pressed and a released event of its own, after the graph's and the lifecycle events
+                const std::size_t slot = graph_.events.size() + 2 + 2 * static_cast<std::size_t>(std::max<std::int64_t>(state.counter, 0));
+                if (valid) { set_output(index, "event", Value::of_ref(event_ref(slot + (state.op == Op::InputReleased ? 1 : 0)))); }
+            } else {
+                set_output(index, "pressed", Value::of_bool(false));
+                Value zero;
+                zero.kind = TypeKind::Float2;
+                set_output(index, "value", zero);
+            }
+            continue;
+        }
+        // any other operation of an extension is not run by this runtime; the specification makes it a no-op
         if (declaration.operation == nullptr) { continue; }
         if (const auto found = kOps.find(declaration.op); found != kOps.end()) {
             state.op = found->second;
@@ -230,7 +259,7 @@ Value Runtime::input(std::uint32_t node, std::string_view id) {
 const Value& Runtime::output(std::uint32_t node, std::string_view socket) {
     NodeState& state = states_[node];
     const bool on_demand = state.op == Op::Pure || state.op == Op::MathSwitch || state.op == Op::MathSelect
-        || state.op == Op::QuatFromAngles || state.op == Op::VariableGet || state.op == Op::PointerGet;
+        || state.op == Op::QuatFromAngles || state.op == Op::InputGet || state.op == Op::VariableGet || state.op == Op::PointerGet;
     if (on_demand && state.evaluated_at != epoch_) {
         evaluate(node);
         state.evaluated_at = epoch_;
@@ -281,6 +310,18 @@ void Runtime::evaluate(std::uint32_t node) {
                 product = out[0];
             }
             state.outputs[0] = std::move(product);
+            break;
+        }
+        case Op::InputGet: {
+            if (state.counter < 0) { break; }
+            const auto action = static_cast<std::size_t>(state.counter);
+            const InputState held = input_enabled(action) ? input_frame_[action] : InputState{};
+            Value value;
+            value.kind = TypeKind::Float2;
+            value.n[0] = held.x;
+            value.n[1] = held.y;
+            set_output(node, "pressed", Value::of_bool(held.pressed));
+            set_output(node, "value", value);
             break;
         }
         case Op::VariableGet:
@@ -384,6 +425,12 @@ void Runtime::activate(std::uint32_t node, std::string_view socket, std::span<co
                 set_output(node, "timeSinceLastTick", Value::of_float(time_ - state.last_call));
             }
             state.last_call = time_;
+            fire(node, "out");
+            break;
+
+        case Op::InputPressed: case Op::InputReleased:
+            // the values of this press or release came with the queued event
+            for (const EventArgument& argument : arguments) { set_output(node, argument.id, argument.value); }
             fire(node, "out");
             break;
 
@@ -676,6 +723,51 @@ void Runtime::activate(std::uint32_t node, std::string_view socket, std::span<co
     }
 }
 
+bool Runtime::send_event(std::string_view id, std::span<const EventArgument> arguments) {
+    if (id.empty()) { return false; }
+    const auto found = std::ranges::find(graph_.events, id, &Event::id);
+    if (found == graph_.events.end()) { return false; }
+    const auto index = static_cast<std::size_t>(found - graph_.events.begin());
+    // keep only values the event declares, under the event's own ids, which outlive the caller's strings
+    std::vector<EventArgument> values;
+    for (const EventValue& value : found->values) {
+        const auto given = std::ranges::find(arguments, std::string_view(value.id), &EventArgument::id);
+        if (given != arguments.end() && given->value.kind == graph_.types[value.initial.type]) { values.push_back({value.id, given->value}); }
+    }
+    for (std::uint32_t node = 0; node < states_.size(); ++node) {
+        if (states_[node].op == Op::Receive && static_cast<std::size_t>(states_[node].counter) == index) {
+            queue_.push_back({node, {}, values, true});
+        }
+    }
+    return true;
+}
+
+bool Runtime::input_enabled(std::size_t action) const {
+    const auto enabled = objects_ != nullptr ? objects_->get(std::format("/extensions/NRG_interactivity_input/actions/{}/enabled", action)) : std::nullopt;
+    return enabled && enabled->as_bool();
+}
+
+void Runtime::set_input(std::size_t action, int controller, bool pressed, double x, double y) {
+    if (action >= input_now_.size()) { return; }
+    InputState& state = input_now_[action];
+    const bool changed = state.pressed != pressed;
+    const double held_for = time_ - state.since;
+    state.x = x;
+    state.y = y;
+    state.pressed = pressed;
+    if (!changed) { return; }
+    if (pressed) { state.since = time_; }
+    // a disabled action still tracks what is held, but tells the graph nothing
+    if (!input_enabled(action)) { return; }
+    const Op wanted = pressed ? Op::InputPressed : Op::InputReleased;
+    for (std::uint32_t node = 0; node < states_.size(); ++node) {
+        if (states_[node].op != wanted || states_[node].counter != static_cast<std::int64_t>(action)) { continue; }
+        std::vector<EventArgument> values = {{"controllerIndex", Value::of_int(controller)}};
+        if (!pressed) { values.push_back({"duration", Value::of_float(held_for)}); }
+        queue_.push_back({node, {}, std::move(values), true});
+    }
+}
+
 std::optional<std::size_t> Runtime::animation_of(const Value& ref) const {
     // a ref stands for the index it ends with
     if (!ref.pointer) { return std::nullopt; }
@@ -846,6 +938,9 @@ void Runtime::tick(double delta_seconds) {
         cancel_delay(id);
         queue_flow(node, "done");
     }
+
+    // input/get reads one state for the whole tick
+    input_frame_ = input_now_;
 
     advance_animations();
 

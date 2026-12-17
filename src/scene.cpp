@@ -159,7 +159,7 @@ constexpr std::string_view kSupportedExtensions[] = {
     "KHR_interactivity", "KHR_lights_punctual", "KHR_texture_transform", "KHR_node_visibility", "KHR_node_selectability",
     "KHR_node_hoverability", "KHR_materials_anisotropy", "KHR_materials_clearcoat", "KHR_materials_dispersion",
     "KHR_materials_emissive_strength", "KHR_materials_ior", "KHR_materials_iridescence", "KHR_materials_sheen",
-    "KHR_materials_specular", "KHR_materials_transmission", "KHR_materials_volume",
+    "KHR_materials_specular", "KHR_materials_transmission", "KHR_materials_volume", "NRG_interactivity_input",
 };
 
 /** Adds the texture transform properties of every texture reference at or below `json`. */
@@ -391,6 +391,19 @@ SceneData read_scene(std::string_view gltf_json) {
                 given("spot/innerConeAngle", TypeKind::Float, Value::of_float(0));
                 given("spot/outerConeAngle", TypeKind::Float, Value::of_float(0.7853981633974483));
             }
+        }
+    }
+
+    // ---- input actions: whether each one is listened to is the graph's to change ----
+    if (const auto input = find(root, "extensions/NRG_interactivity_input")) {
+        const std::vector<element> actions = array_of(*input, "actions");
+        const std::string list = "/extensions/NRG_interactivity_input/actions";
+        constant(list + ".length", int_of(actions.size()));
+        std::size_t index = 0;
+        for (const element action : actions) {
+            bool enabled = true;
+            if (action["enabled"].get(enabled) != simdjson::SUCCESS) { enabled = true; }
+            properties[std::format("{}/{}/enabled", list, index++)] = {Value::of_bool(enabled), false};
         }
     }
 
