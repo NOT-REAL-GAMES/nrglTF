@@ -26,7 +26,10 @@ add_library(nrgltf
     src/c_api.cpp
     src/container.cpp
     src/graph.cpp
+    src/math_ops.cpp
     src/operations.cpp
+    src/runtime.cpp
+    src/scene.cpp
     src/templates.cpp)
 add_library(nrgltf::nrgltf ALIAS nrgltf)
 target_compile_features(nrgltf PRIVATE cxx_std_23)
@@ -69,5 +72,14 @@ if(NRGLTF_BUILD_TESTS)
     target_link_libraries(nrgltf_conformance PRIVATE nrgltf)
     if(NRGLTF_CONFORMANCE_ASSETS_DIR)
         add_test(NAME conformance COMMAND nrgltf_conformance "${NRGLTF_CONFORMANCE_ASSETS_DIR}")
+    endif()
+
+    # runs the test graphs and scores them by their own pass and fail events
+    add_executable(nrgltf_run_assets tests/run_assets.cpp)
+    target_compile_features(nrgltf_run_assets PRIVATE cxx_std_23)
+    target_link_libraries(nrgltf_run_assets PRIVATE nrgltf simdjson::simdjson)
+    if(NRGLTF_CONFORMANCE_ASSETS_DIR)
+        add_test(NAME run_assets COMMAND nrgltf_run_assets "${NRGLTF_CONFORMANCE_ASSETS_DIR}"
+            --known-failures "${CMAKE_CURRENT_SOURCE_DIR}/tests/known_failures.txt")
     endif()
 endif()
