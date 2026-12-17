@@ -32,3 +32,34 @@ jobs:
         run: cmake --build build --config Release --parallel
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
+
+  wasm:
+    runs-on: ubuntu-24.04
+    env:
+      EMSDK_VERSION: 7.0.5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: KhronosGroup/glTF-Test-Assets-Interactivity
+          ref: ${{ env.CONFORMANCE_ASSETS_REF }}
+          path: conformance-assets
+      - name: Install Emscripten
+        run: |
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          "$RUNNER_TEMP/emsdk/emsdk" install "$EMSDK_VERSION"
+          "$RUNNER_TEMP/emsdk/emsdk" activate "$EMSDK_VERSION"
+      - name: Configure
+        run: |
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          emcmake cmake -S . -B build-wasm -DCMAKE_BUILD_TYPE=Release -DNRGLTF_CONFORMANCE_ASSETS_DIR=${{ github.workspace }}/conformance-assets
+      - name: Build
+        run: cmake --build build-wasm --parallel
+      - name: Test
+        run: ctest --test-dir build-wasm --output-on-failure
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nrgltf-wasm
+          path: |
+            build-wasm/nrgltf.mjs
+            build-wasm/nrgltf.wasm
