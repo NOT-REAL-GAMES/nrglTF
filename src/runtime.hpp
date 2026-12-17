@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "animation.hpp"
 #include "graph.hpp"
 #include "math_ops.hpp"
 #include "scene.hpp"
@@ -11,6 +12,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -30,7 +32,7 @@ struct EventArgument {
 class Runtime {
 public:
     /** `objects` may be null, in which case no pointer resolves; it must outlive the runtime. */
-    explicit Runtime(const Graph& graph, ObjectModel* objects = nullptr);
+    explicit Runtime(const Graph& graph, ObjectModel* objects = nullptr, std::span<const Animation> animations = {});
 
     /**
      * Advances time by `delta_seconds` and runs one tick: queued flows (the first tick starts with
@@ -51,7 +53,7 @@ private:
         NoOp, Pure, MathSwitch, MathSelect, QuatFromAngles, VariableGet, PointerGet,
         OnStart, OnTick, Receive, Send, StopPropagation,
         Branch, CancelDelay, DoN, For, MultiGate, Sequence, SetDelay, Switch, Throttle, WaitAll, While,
-        Log, VariableSet, VariableInterpolate, PointerSet, PointerInterpolate, Animation,
+        Log, VariableSet, VariableInterpolate, PointerSet, PointerInterpolate, AnimationStart, AnimationStop, AnimationStopAt,
     };
 
     struct NodeState {
@@ -92,6 +94,23 @@ private:
         bool slerp;
     };
 
+    /** The state of one animation; `active` while animation/start is playing it. */
+    struct Playback {
+        bool playing = false;
+        double playhead = 0, virtual_playhead = 0;
+        bool active = false;
+        double start = 0, end = 0, stop = 0, speed = 1, started_at = 0;
+        /** The animation/start node whose `done` follows the end, and the animation/stopAt node, if any. */
+        std::optional<std::uint32_t> end_node, stop_node;
+    };
+
+    /** The index of the animation a ref names, or nullopt. */
+    std::optional<std::size_t> animation_of(const Value& ref) const;
+    double animation_time(const Playback& playback) const;
+    /** Poses the animation's nodes at the requested time and moves its playhead there. */
+    void apply_animation(std::size_t index, double requested);
+    void advance_animations();
+
     const Value* find_input(std::uint32_t node, std::string_view id);
     Value input(std::uint32_t node, std::string_view id);
     const Value& output(std::uint32_t node, std::string_view socket);
@@ -112,6 +131,8 @@ private:
 
     const Graph& graph_;
     ObjectModel* objects_;
+    std::span<const Animation> animations_;
+    std::vector<Playback> playbacks_;
     std::map<std::string, Interpolation, std::less<>> pointer_interpolations_;
     std::vector<NodeState> states_;
     std::vector<Value> variables_;

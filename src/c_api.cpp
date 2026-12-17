@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "nrgltf/nrgltf.h"
 
+#include "animation.hpp"
 #include "graph.hpp"
 #include "runtime.hpp"
 #include "scene.hpp"
 
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <memory>
@@ -23,10 +25,11 @@ struct nrgltf_asset {
     std::string error;
     nrgltf::Graph graph;
     std::vector<nrgltf::SceneNode> nodes;
+    std::vector<nrgltf::Animation> animations;
 };
 
 struct nrgltf_runtime {
-    explicit nrgltf_runtime(const nrgltf_asset& asset) : objects(asset.nodes), runtime(asset.graph, &objects) {}
+    explicit nrgltf_runtime(const nrgltf_asset& asset) : objects(asset.nodes), runtime(asset.graph, &objects, asset.animations) {}
     nrgltf::Scene objects;
     nrgltf::Runtime runtime;
     nrgltf_event_callback event_callback = nullptr;
@@ -52,28 +55,22 @@ const nrgltf::Graph* valid_graph(const nrgltf_asset* asset) {
     return asset != nullptr && asset->status == NRGLTF_INTERACTIVITY_VALID ? &asset->graph : nullptr;
 }
 
-}  // namespace
-
-extern "C" {
-
-const char* nrgltf_version_string(void) {
-    return NRGLTF_STRINGIFY(NRGLTF_VERSION_MAJOR) "." NRGLTF_STRINGIFY(NRGLTF_VERSION_MINOR) "." NRGLTF_STRINGIFY(NRGLTF_VERSION_PATCH);
-}
-
-const char* nrgltf_result_string(nrgltf_result result) {
-    switch (result) {
-        case NRGLTF_SUCCESS: return "success";
-        case NRGLTF_ERROR_INVALID_ARGUMENT: return "invalid argument";
-        case NRGLTF_ERROR_IO: return "the file could not be read";
-        case NRGLTF_ERROR_NOT_GLTF: return "the data is not a glTF asset";
-        case NRGLTF_ERROR_OUT_OF_MEMORY: return "out of memory";
-        case NRGLTF_ERROR_NO_GRAPH: return "the asset has no valid interactivity graph";
-        case NRGLTF_ERROR_INTERNAL: return "internal error";
+/** A URI with its %XX escapes replaced by the bytes they stand for. */
+std::string percent_decoded(std::string_view uri) {
+    const auto hex = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+    std::string text;
+    for (std::size_t i = 0; i < uri.size(); ++i) {
+        if (uri[i] == '%' && i + 2 < uri.size() && hex(uri[i + 1]) >= 0 && hex(uri[i + 2]) >= 0) {
+            text += static_cast<char>(hex(uri[i + 1]) * 16 + hex(uri[i + 2]));
+            i += 2;
+        } else {
+            text += uri[i];
+        }
     }
-    return "unknown result";
+    return text;
 }
 
-nrgltf_result nrgltf_asset_load_memory(const void* data, size_t size, nrgltf_asset** asset) {
+nrgltf_result load_asset(const void* data, size_t size, nrgltf_asset** asset, const nrgltf::BufferLoader& load_buffer) {
     if (asset == nullptr) { return NRGLTF_ERROR_INVALID_ARGUMENT; }
     *asset = nullptr;
     if (data == nullptr && size != 0) { return NRGLTF_ERROR_INVALID_ARGUMENT; }
@@ -82,9 +79,11 @@ nrgltf_result nrgltf_asset_load_memory(const void* data, size_t size, nrgltf_ass
         auto loaded = std::make_unique<nrgltf_asset>();
         std::optional<std::string> extension;
         try {
-            const std::string_view json = nrgltf::gltf_json_of({static_cast<const char*>(data), size});
+            const std::string_view bytes(static_cast<const char*>(data), size);
+            const std::string_view json = nrgltf::gltf_json_of(bytes);
             extension = nrgltf::find_interactivity_extension(json);
             loaded->nodes = nrgltf::read_scene_nodes(json);
+            loaded->animations = nrgltf::read_animations(json, nrgltf::glb_binary_of(bytes), load_buffer);
         } catch (const std::invalid_argument&) {
             return NRGLTF_ERROR_NOT_GLTF;
         }
@@ -106,6 +105,29 @@ nrgltf_result nrgltf_asset_load_memory(const void* data, size_t size, nrgltf_ass
     }
 }
 
+}  // namespace
+
+extern "C" {
+
+const char* nrgltf_version_string(void) {
+    return NRGLTF_STRINGIFY(NRGLTF_VERSION_MAJOR) "." NRGLTF_STRINGIFY(NRGLTF_VERSION_MINOR) "." NRGLTF_STRINGIFY(NRGLTF_VERSION_PATCH);
+}
+
+const char* nrgltf_result_string(nrgltf_result result) {
+    switch (result) {
+        case NRGLTF_SUCCESS: return "success";
+        case NRGLTF_ERROR_INVALID_ARGUMENT: return "invalid argument";
+        case NRGLTF_ERROR_IO: return "the file could not be read";
+        case NRGLTF_ERROR_NOT_GLTF: return "the data is not a glTF asset";
+        case NRGLTF_ERROR_OUT_OF_MEMORY: return "out of memory";
+        case NRGLTF_ERROR_NO_GRAPH: return "the asset has no valid interactivity graph";
+        case NRGLTF_ERROR_INTERNAL: return "internal error";
+    }
+    return "unknown result";
+}
+
+nrgltf_result nrgltf_asset_load_memory(const void* data, size_t size, nrgltf_asset** asset) { return load_asset(data, size, asset, {}); }
+
 nrgltf_result nrgltf_asset_load_file(const char* path, nrgltf_asset** asset) {
     if (asset == nullptr) { return NRGLTF_ERROR_INVALID_ARGUMENT; }
     *asset = nullptr;
@@ -115,7 +137,19 @@ nrgltf_result nrgltf_asset_load_file(const char* path, nrgltf_asset** asset) {
         if (!file) { return NRGLTF_ERROR_IO; }
         const std::string data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
         if (file.bad()) { return NRGLTF_ERROR_IO; }
-        return nrgltf_asset_load_memory(data.data(), data.size(), asset);
+        // buffers kept in files of their own are read from beside the asset, and from nowhere else
+        const std::filesystem::path directory = std::filesystem::path(path).parent_path();
+        const nrgltf::BufferLoader load_buffer = [&](std::string_view uri) -> std::optional<std::string> {
+            // checked after decoding, so that an escaped ".." cannot slip through
+            const std::string name = percent_decoded(uri);
+            if (name.empty() || name.front() == '/' || name.find_first_of(":\\") != std::string::npos || name.find("..") != std::string::npos) {
+                return std::nullopt;
+            }
+            std::ifstream buffer(directory / std::filesystem::path(name), std::ios::binary);
+            if (!buffer) { return std::nullopt; }
+            return std::string((std::istreambuf_iterator<char>(buffer)), std::istreambuf_iterator<char>());
+        };
+        return load_asset(data.data(), data.size(), asset, load_buffer);
     } catch (const std::bad_alloc&) {
         return NRGLTF_ERROR_OUT_OF_MEMORY;
     } catch (...) {

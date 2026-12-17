@@ -12,14 +12,14 @@ It is a self-contained package: C++23 inside, a plain C interface outside
 Early. This version loads `.gltf` and `.glb` files, validates the default interactivity graph by
 the rules of the specification and runs it: events, variables, flow control, delays,
 interpolation and the math and type operations. Of the glTF Object Model it knows the nodes
-(transforms, hierarchy, mesh, camera and skin), which is enough to move things; animations,
+(transforms, hierarchy, mesh, camera and skin) and plays the animations that move them;
 cameras, lights and materials are not there yet.
 
 | | |
 |---|---|
 | Reading and validating graphs | Done. Checked against every asset of [glTF-Test-Assets-Interactivity](https://github.com/KhronosGroup/glTF-Test-Assets-Interactivity): all valid graphs are accepted and all invalid ones are rejected. |
-| Running graphs | Core operations run. 145 of the 158 indexed test assets pass by their own pass and fail events (930 of 1135 sub-tests). The 13 that fail are listed in [`tests/known_failures.txt`](tests/known_failures.txt); each needs scene data from the next row. The assets that need simulated hover and select, or two files at once, are not run yet. |
-| Scene data (object model pointers, animation) | Node transforms, matrices, hierarchy and mesh, camera and skin references. Animations, cameras, lights, materials and morph target weights are not started. |
+| Running graphs | Core operations run. 151 of the 158 indexed test assets pass by their own pass and fail events (978 of 1135 sub-tests). The 7 that fail are listed in [`tests/known_failures.txt`](tests/known_failures.txt); each needs scene data from the next row. The assets that need simulated hover and select, or two files at once, are not run yet. |
+| Scene data (object model pointers, animation) | Node transforms, matrices, hierarchy and mesh, camera and skin references. Animations of node translation, rotation and scale play, with `animation/start`, `stop` and `stopAt`; their data is read from the `.glb`, from `data:` URIs and from files beside the asset. Cameras, lights, materials, morph target weights, sparse accessors and `KHR_animation_pointer` are not started. |
 | Sending events into a graph from the host | Not started |
 | `NRG_interactivity_*` extensions (input, UI, scene) | Read as declared operations; not run |
 | WebAssembly build | Not started |

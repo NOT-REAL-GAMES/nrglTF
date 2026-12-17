@@ -93,7 +93,8 @@ std::mt19937& random_engine() {
 
 }  // namespace
 
-Runtime::Runtime(const Graph& graph, ObjectModel* objects) : graph_(graph), objects_(objects) {
+Runtime::Runtime(const Graph& graph, ObjectModel* objects, std::span<const Animation> animations)
+    : graph_(graph), objects_(objects), animations_(animations), playbacks_(animations.size()) {
     static const std::unordered_map<std::string_view, Op> kOps = {
         {"math/switch", Op::MathSwitch}, {"math/quatFromAngles", Op::QuatFromAngles}, {"math/select", Op::MathSelect}, {"variable/get", Op::VariableGet},
         {"pointer/get", Op::PointerGet}, {"event/onStart", Op::OnStart}, {"event/onTick", Op::OnTick},
@@ -103,7 +104,7 @@ Runtime::Runtime(const Graph& graph, ObjectModel* objects) : graph_(graph), obje
         {"flow/switch", Op::Switch}, {"flow/throttle", Op::Throttle}, {"flow/waitAll", Op::WaitAll}, {"flow/while", Op::While},
         {"debug/log", Op::Log}, {"variable/set", Op::VariableSet}, {"variable/interpolate", Op::VariableInterpolate},
         {"pointer/set", Op::PointerSet}, {"pointer/interpolate", Op::PointerInterpolate},
-        {"animation/start", Op::Animation}, {"animation/stop", Op::Animation}, {"animation/stopAt", Op::Animation},
+        {"animation/start", Op::AnimationStart}, {"animation/stop", Op::AnimationStop}, {"animation/stopAt", Op::AnimationStopAt},
     };
 
     for (const Variable& variable : graph_.variables) {
@@ -305,7 +306,7 @@ bool Runtime::accepts_flow(std::uint32_t node, std::string_view socket) const {
     switch (state.op) {
         case Op::Send: case Op::StopPropagation: case Op::Branch: case Op::CancelDelay: case Op::For: case Op::Sequence:
         case Op::Switch: case Op::While: case Op::Log: case Op::VariableSet: case Op::VariableInterpolate:
-        case Op::PointerSet: case Op::PointerInterpolate: case Op::Animation:
+        case Op::PointerSet: case Op::PointerInterpolate: case Op::AnimationStart: case Op::AnimationStop: case Op::AnimationStopAt:
             return socket == "in";
         case Op::DoN: case Op::MultiGate: case Op::Throttle: return socket == "in" || socket == "reset";
         case Op::SetDelay: return socket == "in" || socket == "cancel";
@@ -623,14 +624,148 @@ void Runtime::activate(std::uint32_t node, std::string_view socket, std::span<co
             break;
         }
 
-        // no animation exists yet
-        case Op::Animation: fire(node, "err"); break;
+        case Op::AnimationStart: {
+            const auto animation = animation_of(input(node, "animation"));
+            const double start = input(node, "startTime").as_float(), end = input(node, "endTime").as_float();
+            const double speed = input(node, "speed").as_float();
+            // the end may be infinite, for playback that never finishes by itself
+            if (!animation || !std::isfinite(start) || std::isnan(end) || !std::isfinite(speed) || speed <= 0) { fire(node, "err"); break; }
+            Playback& playback = playbacks_[*animation];
+            playback.playing = playback.active = true;
+            playback.start = start;
+            playback.end = playback.stop = end;
+            playback.speed = speed;
+            playback.started_at = time_;
+            playback.end_node = node;
+            playback.stop_node.reset();
+            playback.virtual_playhead = start;
+            apply_animation(*animation, start);
+            fire(node, "out");
+            break;
+        }
+
+        case Op::AnimationStop: {
+            const auto animation = animation_of(input(node, "animation"));
+            if (!animation) { fire(node, "err"); break; }
+            Playback& playback = playbacks_[*animation];
+            // it rests where it is now, and nobody's `done` follows
+            const double now = animation_time(playback);
+            playback.playing = playback.active = false;
+            playback.end_node.reset();
+            playback.stop_node.reset();
+            playback.virtual_playhead = now;
+            apply_animation(*animation, now);
+            fire(node, "out");
+            break;
+        }
+
+        case Op::AnimationStopAt: {
+            const auto animation = animation_of(input(node, "animation"));
+            const double stop = input(node, "stopTime").as_float();
+            if (!animation || std::isnan(stop)) { fire(node, "err"); break; }
+            Playback& playback = playbacks_[*animation];
+            if (playback.active) {
+                playback.stop = stop;
+                playback.stop_node = node;
+            }
+            fire(node, "out");
+            break;
+        }
 
         default: break;
     }
 }
 
+std::optional<std::size_t> Runtime::animation_of(const Value& ref) const {
+    // a ref stands for the index it ends with
+    if (!ref.pointer) { return std::nullopt; }
+    const std::size_t slash = ref.pointer->rfind('/');
+    if (slash == std::string::npos) { return std::nullopt; }
+    const std::string_view digits = std::string_view(*ref.pointer).substr(slash + 1);
+    if (digits.empty() || digits.size() > 9 || !std::ranges::all_of(digits, [](char c) { return c >= '0' && c <= '9'; })) { return std::nullopt; }
+    const std::size_t index = std::stoul(std::string(digits));
+    return index < animations_.size() ? std::optional<std::size_t>(index) : std::nullopt;
+}
+
+double Runtime::animation_time(const Playback& playback) const {
+    if (!playback.active) { return playback.virtual_playhead; }
+    const double direction = playback.start <= playback.end ? 1.0 : -1.0;
+    return playback.start + direction * std::max(0.0, time_ - playback.started_at) * playback.speed;
+}
+
+void Runtime::apply_animation(std::size_t index, double requested) {
+    const Animation& animation = animations_[index];
+    // the requested time wraps into one pass of the animation, so that it loops
+    double time = 0;
+    if (std::isfinite(animation.max_time) && animation.max_time != 0) {
+        const double max = animation.max_time;
+        const double iteration = requested > 0 ? std::ceil((requested - max) / max) : std::floor(requested / max);
+        time = requested - iteration * max;
+    }
+    playbacks_[index].playhead = time;
+    if (objects_ == nullptr) { return; }
+    static constexpr std::string_view kNames[] = {"translation", "rotation", "scale"};
+    for (const AnimationChannel& channel : animation.channels) {
+        Value value;
+        value.kind = channel.path == AnimationChannel::Path::Rotation ? TypeKind::Float4 : TypeKind::Float3;
+        channel.sample(time, value.n.data());
+        objects_->set(std::format("/nodes/{}/{}", channel.node, kNames[static_cast<std::size_t>(channel.path)]), value);
+    }
+}
+
+void Runtime::advance_animations() {
+    for (std::size_t index = 0; index < playbacks_.size(); ++index) {
+        Playback& playback = playbacks_[index];
+        if (!playback.active) { continue; }
+        const double now = animation_time(playback);
+        // a stop time only counts inside the span being played; otherwise playback runs to its end
+        const bool forward = playback.start < playback.end;
+        const bool stops = playback.stop_node && (forward ? playback.stop >= playback.start && playback.stop < playback.end
+            : playback.start > playback.end && playback.stop <= playback.start && playback.stop > playback.end);
+        const double finish = stops ? playback.stop : playback.end;
+        // a span of no length is over at once
+        const bool reached = std::isfinite(finish) && (playback.start == playback.end || (forward ? now >= finish : now <= finish));
+        if (!reached) {
+            playback.virtual_playhead = now;
+            apply_animation(index, now);
+            continue;
+        }
+        const auto done = stops ? playback.stop_node : playback.end_node;
+        playback.playing = playback.active = false;
+        playback.end_node.reset();
+        playback.stop_node.reset();
+        playback.virtual_playhead = finish;
+        apply_animation(index, finish);
+        if (done) { queue_flow(*done, "done"); }
+    }
+}
+
 std::optional<Value> Runtime::own_property(std::string_view pointer) const {
+    constexpr std::string_view animations = "/animations/";
+    if (pointer.starts_with(animations)) {
+        const std::string_view rest = pointer.substr(animations.size());
+        const std::size_t slash = rest.find('/');
+        const std::string_view digits = rest.substr(0, slash);
+        if (digits.empty() || digits.size() > 9 || (digits.size() > 1 && digits[0] == '0')
+            || !std::ranges::all_of(digits, [](char c) { return c >= '0' && c <= '9'; })) {
+            return std::nullopt;
+        }
+        const std::size_t index = std::stoul(std::string(digits));
+        if (index >= animations_.size()) { return std::nullopt; }
+        if (slash == std::string_view::npos) { return Value::of_ref(std::string(pointer)); }
+        constexpr std::string_view state = "/extensions/KHR_interactivity/";
+        const std::string_view name = rest.substr(slash);
+        if (!name.starts_with(state)) { return std::nullopt; }
+        const std::string_view property = name.substr(state.size());
+        const Playback& playback = playbacks_[index];
+        if (property == "isPlaying") { return Value::of_bool(playback.playing); }
+        if (property == "playhead") { return Value::of_float(playback.playhead); }
+        if (property == "virtualPlayhead") { return Value::of_float(playback.virtual_playhead); }
+        if (property == "minTime") { return Value::of_float(animations_[index].min_time); }
+        if (property == "maxTime") { return Value::of_float(animations_[index].max_time); }
+        return std::nullopt;
+    }
+
     // events and pending delays are objects of the graph itself; each reads as a ref to itself
     constexpr std::string_view events = "/extensions/KHR_interactivity/events/", delays = "/extensions/KHR_interactivity/delays/";
     const bool is_event = pointer.starts_with(events);
@@ -711,6 +846,8 @@ void Runtime::tick(double delta_seconds) {
         cancel_delay(id);
         queue_flow(node, "done");
     }
+
+    advance_animations();
 
     cancelled_events_.clear();
     pending_cancelled_events_.clear();

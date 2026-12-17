@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "graph.hpp"
 
+#include "animation.hpp"
+
 #include <simdjson.h>
 
 #include <cstring>
@@ -31,6 +33,23 @@ std::string_view gltf_json_of(std::string_view data) {
     // a UTF-8 byte order mark is not allowed by glTF, but is harmless to skip
     if (data.starts_with("\xEF\xBB\xBF")) { data.remove_prefix(3); }
     return data;
+}
+
+std::string_view glb_binary_of(std::string_view data) {
+    constexpr std::uint32_t kBinChunk = 0x004E4942;  // "BIN"
+    if (data.size() < 20 || read_u32(data, 0) != kGlbMagic) { return {}; }
+    // chunks follow the 12-byte header, each with an 8-byte header of its own and padded to 4 bytes
+    std::size_t offset = 12;
+    while (data.size() - offset >= 8) {
+        const std::uint32_t length = read_u32(data, offset);
+        const std::uint32_t type = read_u32(data, offset + 4);
+        if (length > data.size() - offset - 8) { return {}; }
+        if (type == kBinChunk) { return data.substr(offset + 8, length); }
+        const std::size_t advance = 8 + static_cast<std::size_t>(length) + ((4 - length % 4) % 4);
+        if (advance > data.size() - offset) { return {}; }
+        offset += advance;
+    }
+    return {};
 }
 
 std::optional<std::string> find_interactivity_extension(std::string_view gltf_json) {
