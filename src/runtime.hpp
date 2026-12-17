@@ -2,6 +2,7 @@
 #pragma once
 
 #include "animation.hpp"
+#include "extensions.hpp"
 #include "graph.hpp"
 #include "math_ops.hpp"
 #include "scene.hpp"
@@ -25,6 +26,48 @@ struct EventArgument {
     Value value;
 };
 
+/** A line of text for the host to present (ui/showLine). */
+struct LineRequest {
+    int text = -1;
+    /** Speaker index, or -1. */
+    int speaker = -1;
+    /** Seconds to show it; 0 means until the player dismisses it. */
+    double duration = 0;
+};
+
+/** A question for the player (ui/showChoices). */
+struct ChoicesRequest {
+    /** String index of the question, or -1. */
+    int prompt = -1;
+    /** String index of each option, or -1 where the slot is empty. */
+    int text[4] = {-1, -1, -1, -1};
+    bool enabled[4] = {false, false, false, false};
+    /** Seconds allowed; 0 means no limit. */
+    double timeout = 0;
+};
+
+/**
+ * How the runtime asks its host to present interface elements. The runtime keeps the time
+ * limits itself and calls the hide function when an element goes away for any reason other than
+ * the host's own dismiss_line or choose. Without a host, the operations take their `err` flow.
+ */
+struct UiHost {
+    std::function<void(const LineRequest&)> show_line;
+    std::function<void()> hide_line;
+    std::function<void(const ChoicesRequest&)> show_choices;
+    std::function<void()> hide_choices;
+    std::function<void(int node, int text, int action)> show_prompt;
+    std::function<void(int node)> hide_prompt;
+};
+
+/** What a host does for NRG_interactivity_scene. A function left empty means the host cannot do that. */
+struct SceneHost {
+    /** Start preparing a linked asset; answer later, or at once, with Runtime::asset_loaded. */
+    std::function<void(int asset)> load_asset;
+    /** The graph has ended and the linked asset is to take its place. */
+    std::function<void(int asset)> switch_asset;
+};
+
 /**
  * Runs one graph. Time only advances through tick(), so a host decides the pace and a test can
  * run a minute of graph time in an instant. The graph must outlive the runtime.
@@ -32,7 +75,8 @@ struct EventArgument {
 class Runtime {
 public:
     /** `objects` may be null, in which case no pointer resolves; it must outlive the runtime. */
-    explicit Runtime(const Graph& graph, ObjectModel* objects = nullptr, std::span<const Animation> animations = {});
+    explicit Runtime(const Graph& graph, ObjectModel* objects = nullptr, std::span<const Animation> animations = {},
+                     const UiData* ui = nullptr, const LinkData* links = nullptr, SharedValues* shared = nullptr);
 
     /**
      * Advances time by `delta_seconds` and runs one tick: queued flows (the first tick starts with
@@ -59,6 +103,29 @@ public:
      */
     void set_input(std::size_t action, int controller, bool pressed, double x, double y);
 
+    /** The host that presents lines, choices and prompts; null when there is none. Not owned. */
+    const UiHost* ui_host = nullptr;
+    /** The player dismissed the line on show. Its `done` flow runs on the next tick. False when no line is on show. */
+    bool dismiss_line();
+    /** The player picked an option. Its `chosen` flow runs on the next tick. False when that slot cannot be picked now. */
+    bool choose(int option);
+    /** The host that loads and switches to linked assets; null when there is none. Not owned. */
+    const SceneHost* scene_host = nullptr;
+    /**
+     * The host finished, or failed, preparing a linked asset. Nodes waiting for it continue on
+     * the next tick. A host may also report an asset it prepared unasked. False when out of range.
+     */
+    bool asset_loaded(int asset, bool success);
+    /** The linked asset the graph has switched to, or -1. Once set, the graph has ended and ticks do nothing. */
+    int switched_to() const { return switched_to_; }
+    /** The declared shared value of that name, or null. */
+    const Value* shared_value(std::string_view name) const;
+    /** Writes a declared shared value; false when no value of that name and type is declared. */
+    bool set_shared_value(std::string_view name, const Value& value);
+
+    /** The index of the locale in use, which a graph reads as /extensions/NRG_interactivity_ui/locale. */
+    int locale = 0;
+
     const std::vector<Value>& variables() const { return variables_; }
     double time() const { return time_; }
 
@@ -68,7 +135,8 @@ private:
         OnStart, OnTick, Receive, Send, StopPropagation,
         Branch, CancelDelay, DoN, For, MultiGate, Sequence, SetDelay, Switch, Throttle, WaitAll, While,
         Log, VariableSet, VariableInterpolate, PointerSet, PointerInterpolate, AnimationStart, AnimationStop, AnimationStopAt,
-        InputPressed, InputReleased, InputGet,
+        InputPressed, InputReleased, InputGet, ShowLine, ShowChoices, ShowPrompt,
+        SceneLoad, SceneSwitch, SharedGet, SharedSet,
     };
 
     struct NodeState {
@@ -128,6 +196,23 @@ private:
 
     bool input_enabled(std::size_t action) const;
 
+    /** A line or a set of choices on show: the node that asked, and when its time runs out. */
+    struct UiRequest {
+        std::uint32_t node;
+        /** Infinity when there is no limit. */
+        double deadline;
+        bool pickable[4] = {false, false, false, false};
+    };
+
+    bool valid_string(int index) const { return ui_ != nullptr && index >= 0 && static_cast<std::size_t>(index) < ui_->strings.size(); }
+    void advance_ui();
+
+    enum class LoadState : std::uint8_t { Unloaded, Loading, Loaded };
+    /** The index of a linked asset that can be loaded, or -1. */
+    int usable_asset(const Value& index) const;
+    void switch_now(int asset);
+    void advance_scene();
+
     /** The index of the animation a ref names, or nullopt. */
     std::optional<std::size_t> animation_of(const Value& ref) const;
     double animation_time(const Playback& playback) const;
@@ -137,6 +222,8 @@ private:
 
     const Value* find_input(std::uint32_t node, std::string_view id);
     Value input(std::uint32_t node, std::string_view id);
+    /// The value of an input the node may leave out: an extension operation declares only the sockets it uses.
+    Value input_or(std::uint32_t node, std::string_view id, const Value& fallback);
     const Value& output(std::uint32_t node, std::string_view socket);
     void evaluate(std::uint32_t node);
     void set_output(std::uint32_t node, std::string_view socket, Value value);
@@ -151,6 +238,8 @@ private:
     std::optional<std::string> resolve_pointer(std::uint32_t node);
     /** A property the runtime itself holds (an event or a pending delay), or nullopt. */
     std::optional<Value> own_property(std::string_view pointer) const;
+    /** The declared shared value a pointer names, or null. */
+    const LinkData::Shared* shared_of(std::string_view pointer) const;
     std::string format_log(std::uint32_t node, const std::string& message);
 
     const Graph& graph_;
@@ -159,6 +248,20 @@ private:
     std::vector<Playback> playbacks_;
     /** The state the host last reported, and the copy of it that this tick's input/get nodes read. */
     std::vector<InputState> input_now_, input_frame_;
+    const UiData* ui_;
+    const LinkData* links_;
+    /** Used when the host gives no store of its own. */
+    SharedValues own_shared_;
+    SharedValues* shared_;
+    std::vector<LoadState> asset_states_;
+    /** Nodes whose `done` or `err` follows the end of a load: asset and scene/load node. */
+    std::vector<std::pair<int, std::uint32_t>> load_waiters_;
+    /** A scene/switch waiting for its asset: the asset (or -1), the node, and whether the asset is ready. */
+    int pending_switch_ = -1;
+    std::uint32_t switch_node_ = 0;
+    bool switch_ready_ = false;
+    int switched_to_ = -1;
+    std::optional<UiRequest> line_, choices_;
     std::map<std::string, Interpolation, std::less<>> pointer_interpolations_;
     std::vector<NodeState> states_;
     std::vector<Value> variables_;

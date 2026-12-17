@@ -284,6 +284,177 @@ NRGLTF_API const char* nrgltf_asset_input_action_hint(const nrgltf_asset* asset,
 NRGLTF_API nrgltf_result nrgltf_runtime_set_input(nrgltf_runtime* runtime, size_t action, int controller, bool pressed, double x, double y);
 
 /*
+ * Text, dialogue and choices (NRG_interactivity_ui).
+ *
+ * An asset carries a string table and asks for interface elements by meaning: show this line,
+ * ask this question, label that node. It says nothing about layout or style. The host draws each
+ * request its own way and reports what the player did.
+ */
+
+/** The number of languages the asset's text comes in. */
+NRGLTF_API size_t nrgltf_asset_locale_count(const nrgltf_asset* asset);
+
+/** The BCP 47 tag of a locale, such as "en" or "is", or NULL when out of range. */
+NRGLTF_API const char* nrgltf_asset_locale(const nrgltf_asset* asset, size_t locale);
+
+NRGLTF_API size_t nrgltf_asset_string_count(const nrgltf_asset* asset);
+
+/**
+ * A text of the string table as UTF-8, in the given locale. A text the asset does not give in
+ * that locale comes in the first one. NULL when the string index is out of range.
+ */
+NRGLTF_API const char* nrgltf_asset_string(const nrgltf_asset* asset, size_t string, size_t locale);
+
+NRGLTF_API size_t nrgltf_asset_speaker_count(const nrgltf_asset* asset);
+
+/** The string index of a speaker's name, or -1 when it has none or is out of range. */
+NRGLTF_API int nrgltf_asset_speaker_name(const nrgltf_asset* asset, size_t speaker);
+
+/** The glTF node a speaker is, for placing a bubble or turning a camera, or -1 when it has none. */
+NRGLTF_API int nrgltf_asset_speaker_node(const nrgltf_asset* asset, size_t speaker);
+
+/** One line of text to present. */
+typedef struct nrgltf_line {
+    /** String index of the line. */
+    int text;
+    /** Speaker index, or -1 when nobody is named. */
+    int speaker;
+    /** Seconds the line is meant to stay, or 0 for until the player dismisses it. */
+    double duration;
+} nrgltf_line;
+
+/** A question with up to four options, to present in slot order. */
+typedef struct nrgltf_choices {
+    /** String index of the question, or -1 when there is none. */
+    int prompt;
+    /** String index of each option, or -1 where the slot is empty. */
+    int text[4];
+    /** Whether each option can be picked. A disabled option may be shown as unavailable or hidden. */
+    bool enabled[4];
+    /** Seconds the player has, or 0 for no limit. */
+    double timeout;
+} nrgltf_choices;
+
+/**
+ * The functions a host gives the runtime to present interface elements. Any of them may be NULL;
+ * an operation whose show function is missing takes its `err` flow, as it does when no callbacks
+ * are set at all.
+ *
+ * The runtime keeps the time limits itself. It calls a hide function when an element goes away
+ * for a reason the host did not cause: its time ran out or the graph cancelled it. It does not
+ * call hide after nrgltf_runtime_dismiss_line or nrgltf_runtime_choose, nor before showing a new
+ * line or question in place of the old one. The functions are called during nrgltf_runtime_tick
+ * and must not tick or destroy the runtime.
+ */
+typedef struct nrgltf_ui_callbacks {
+    void* user;
+    void (*show_line)(void* user, const nrgltf_line* line);
+    void (*hide_line)(void* user);
+    void (*show_choices)(void* user, const nrgltf_choices* choices);
+    void (*hide_choices)(void* user);
+    /** Attach a short label to a node; `action` is an input action to show beside it, or -1. */
+    void (*show_prompt)(void* user, int node, int text, int action);
+    void (*hide_prompt)(void* user, int node);
+} nrgltf_ui_callbacks;
+
+/** Sets the functions that present interface elements. The struct is copied. NULL removes them. */
+NRGLTF_API void nrgltf_runtime_set_ui_callbacks(nrgltf_runtime* runtime, const nrgltf_ui_callbacks* callbacks);
+
+/**
+ * Tells the graph that the player dismissed the line on show; what follows the line runs on the
+ * next tick. Fails with NRGLTF_ERROR_INVALID_ARGUMENT when no line is on show.
+ */
+NRGLTF_API nrgltf_result nrgltf_runtime_dismiss_line(nrgltf_runtime* runtime);
+
+/**
+ * Tells the graph which option (0 to 3) the player picked; what follows runs on the next tick.
+ * Fails with NRGLTF_ERROR_INVALID_ARGUMENT when no question is on show or the option is empty
+ * or disabled.
+ */
+NRGLTF_API nrgltf_result nrgltf_runtime_choose(nrgltf_runtime* runtime, int option);
+
+/**
+ * Tells the graph which locale the host shows text in, which a graph can read. It does not
+ * change what nrgltf_asset_string returns. Out-of-range values are ignored. The default is 0.
+ */
+NRGLTF_API void nrgltf_runtime_set_locale(nrgltf_runtime* runtime, size_t locale);
+
+/*
+ * Linked assets and shared values (NRG_interactivity_scene).
+ *
+ * A game is usually more than one asset. An asset lists the others it can lead to; its graph asks
+ * the host to prepare one and to switch to it. The runtime opens no files itself. After a switch
+ * the graph has ended: the host loads the linked asset, creates a runtime for it, hands over the
+ * shared values with nrgltf_runtime_adopt_shared, and destroys the old runtime.
+ */
+
+/** The number of linked assets the asset lists. */
+NRGLTF_API size_t nrgltf_asset_linked_asset_count(const nrgltf_asset* asset);
+
+/**
+ * The relative URI of a linked asset, to resolve against the asset that lists it. NULL when out
+ * of range, and also when the entry's URI is missing, absolute or has a scheme; the runtime
+ * refuses to load or switch to such an entry.
+ */
+NRGLTF_API const char* nrgltf_asset_linked_asset_uri(const nrgltf_asset* asset, size_t linked_asset);
+
+/** The display name of a linked asset, or NULL when it has none or is out of range. */
+NRGLTF_API const char* nrgltf_asset_linked_asset_name(const nrgltf_asset* asset, size_t linked_asset);
+
+/**
+ * The functions a host gives the runtime to move between assets. They are called during
+ * nrgltf_runtime_tick and must not tick or destroy the runtime.
+ *
+ * load_asset: start preparing the linked asset, and answer with nrgltf_runtime_asset_loaded, from
+ * inside the call or any time later. May be NULL when the host loads as part of switching; then
+ * scene/load takes its `err` flow and scene/switch calls switch_asset straight away.
+ *
+ * switch_asset: the graph has ended and the linked asset is to take its place. When this is NULL,
+ * scene/switch takes its `err` flow.
+ */
+typedef struct nrgltf_scene_callbacks {
+    void* user;
+    void (*load_asset)(void* user, size_t linked_asset);
+    void (*switch_asset)(void* user, size_t linked_asset);
+} nrgltf_scene_callbacks;
+
+/** Sets the functions that move between assets. The struct is copied. NULL removes them. */
+NRGLTF_API void nrgltf_runtime_set_scene_callbacks(nrgltf_runtime* runtime, const nrgltf_scene_callbacks* callbacks);
+
+/**
+ * Tells the graph that a linked asset is ready, or that preparing it failed. Nodes waiting for it
+ * continue on the next tick. A host may also report an asset it prepared without being asked.
+ */
+NRGLTF_API nrgltf_result nrgltf_runtime_asset_loaded(nrgltf_runtime* runtime, size_t linked_asset, bool success);
+
+/**
+ * The linked asset the graph switched to, or -1 while it is still running. Once this is not -1,
+ * ticking does nothing; a host that prefers polling to the switch_asset callback checks it after
+ * each tick.
+ */
+NRGLTF_API int nrgltf_runtime_switch_target(const nrgltf_runtime* runtime);
+
+/**
+ * Reads a shared value the asset declares, by name. Fails with NRGLTF_ERROR_INVALID_ARGUMENT when
+ * the asset declares no usable value of that name.
+ */
+NRGLTF_API nrgltf_result nrgltf_runtime_get_shared(const nrgltf_runtime* runtime, const char* name, nrgltf_value* value);
+
+/**
+ * Writes a shared value the asset declares, for example when restoring a saved game. The type of
+ * `value` must be the declared one.
+ */
+NRGLTF_API nrgltf_result nrgltf_runtime_set_shared(nrgltf_runtime* runtime, const char* name, const nrgltf_value* value);
+
+/**
+ * Hands the shared values of one runtime to another: every value `from` holds, including those it
+ * carried over from earlier assets, replaces the initial value in `runtime` where name and type
+ * match, and is kept for later assets where they do not. Call it before the first tick of
+ * `runtime`.
+ */
+NRGLTF_API nrgltf_result nrgltf_runtime_adopt_shared(nrgltf_runtime* runtime, const nrgltf_runtime* from);
+
+/*
  * The operations this version of the library knows the sockets of.
  */
 

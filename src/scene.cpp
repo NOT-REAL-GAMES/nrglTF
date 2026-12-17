@@ -160,6 +160,7 @@ constexpr std::string_view kSupportedExtensions[] = {
     "KHR_node_hoverability", "KHR_materials_anisotropy", "KHR_materials_clearcoat", "KHR_materials_dispersion",
     "KHR_materials_emissive_strength", "KHR_materials_ior", "KHR_materials_iridescence", "KHR_materials_sheen",
     "KHR_materials_specular", "KHR_materials_transmission", "KHR_materials_volume", "NRG_interactivity_input",
+    "NRG_interactivity_ui", "NRG_interactivity_scene",
 };
 
 /** Adds the texture transform properties of every texture reference at or below `json`. */

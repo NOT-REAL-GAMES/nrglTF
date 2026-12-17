@@ -4,6 +4,7 @@
 #include "templates.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <format>
 #include <random>
@@ -93,8 +94,17 @@ std::mt19937& random_engine() {
 
 }  // namespace
 
-Runtime::Runtime(const Graph& graph, ObjectModel* objects, std::span<const Animation> animations)
-    : graph_(graph), objects_(objects), animations_(animations), playbacks_(animations.size()) {
+Runtime::Runtime(const Graph& graph, ObjectModel* objects, std::span<const Animation> animations, const UiData* ui, const LinkData* links,
+                 SharedValues* shared)
+    : graph_(graph), objects_(objects), animations_(animations), playbacks_(animations.size()), ui_(ui), links_(links),
+      shared_(shared != nullptr ? shared : &own_shared_) {
+    if (links_ != nullptr) {
+        asset_states_.resize(links_->assets.size(), LoadState::Unloaded);
+        // an initial value only applies when the host holds none of that name and type yet
+        for (const LinkData::Shared& entry : links_->shared) {
+            if (entry.kind != TypeKind::Custom) { shared_->try_emplace({entry.name, entry.kind}, entry.initial); }
+        }
+    }
     static const std::unordered_map<std::string_view, Op> kOps = {
         {"math/switch", Op::MathSwitch}, {"math/quatFromAngles", Op::QuatFromAngles}, {"math/select", Op::MathSelect}, {"variable/get", Op::VariableGet},
         {"pointer/get", Op::PointerGet}, {"event/onStart", Op::OnStart}, {"event/onTick", Op::OnTick},
@@ -144,6 +154,37 @@ Runtime::Runtime(const Graph& graph, ObjectModel* objects, std::span<const Anima
                 Value zero;
                 zero.kind = TypeKind::Float2;
                 set_output(index, "value", zero);
+            }
+            continue;
+        }
+        if (declaration.extension == "NRG_interactivity_ui") {
+            if (declaration.op == "ui/showLine") { state.op = Op::ShowLine; }
+            else if (declaration.op == "ui/showChoices") { state.op = Op::ShowChoices; set_output(index, "choice", Value::of_int(-1)); }
+            else if (declaration.op == "ui/showPrompt") { state.op = Op::ShowPrompt; state.counter = -1; }
+            continue;
+        }
+        if (declaration.extension == "NRG_interactivity_scene") {
+            if (declaration.op == "scene/load") { state.op = Op::SceneLoad; }
+            else if (declaration.op == "scene/switch") { state.op = Op::SceneSwitch; }
+            else if (declaration.op == "scene/getShared" || declaration.op == "scene/setShared") {
+                // the node works on one declared value, and only with the socket type that value has; otherwise it is inert
+                const bool reads = declaration.op == "scene/getShared";
+                const auto chosen = integer_cases(configuration(index, "shared"));
+                state.counter = -1;
+                if (links_ != nullptr && chosen.size() == 1 && configuration(index, "shared")->size() == 1 && chosen.front() >= 0
+                    && static_cast<std::size_t>(chosen.front()) < links_->shared.size()) {
+                    const TypeKind kind = links_->shared[static_cast<std::size_t>(chosen.front())].kind;
+                    bool typed = false;
+                    if (reads) {
+                        const auto found = std::ranges::find(node.outputs, std::string_view("value"), &NodeOutput::id);
+                        typed = found != node.outputs.end() && found->kind == kind;
+                    } else {
+                        const auto found = std::ranges::find(node.inputs, std::string_view("value"), &NodeInput::id);
+                        typed = found != node.inputs.end() && found->kind == kind;
+                    }
+                    if (kind != TypeKind::Custom && typed) { state.counter = chosen.front(); }
+                }
+                state.op = reads ? Op::SharedGet : Op::SharedSet;
             }
             continue;
         }
@@ -256,10 +297,15 @@ Value Runtime::input(std::uint32_t node, std::string_view id) {
     return output(link.node, link.socket);
 }
 
+Value Runtime::input_or(std::uint32_t node, std::string_view id, const Value& fallback) {
+    const auto& inputs = graph_.nodes[node].inputs;
+    return std::ranges::find(inputs, id, &NodeInput::id) == inputs.end() ? fallback : input(node, id);
+}
+
 const Value& Runtime::output(std::uint32_t node, std::string_view socket) {
     NodeState& state = states_[node];
     const bool on_demand = state.op == Op::Pure || state.op == Op::MathSwitch || state.op == Op::MathSelect
-        || state.op == Op::QuatFromAngles || state.op == Op::InputGet || state.op == Op::VariableGet || state.op == Op::PointerGet;
+        || state.op == Op::QuatFromAngles || state.op == Op::InputGet || state.op == Op::SharedGet || state.op == Op::VariableGet || state.op == Op::PointerGet;
     if (on_demand && state.evaluated_at != epoch_) {
         evaluate(node);
         state.evaluated_at = epoch_;
@@ -324,6 +370,12 @@ void Runtime::evaluate(std::uint32_t node) {
             set_output(node, "value", value);
             break;
         }
+        case Op::SharedGet: {
+            if (state.counter < 0) { break; }
+            const LinkData::Shared& entry = links_->shared[static_cast<std::size_t>(state.counter)];
+            set_output(node, "value", shared_->at({entry.name, entry.kind}));
+            break;
+        }
         case Op::VariableGet:
             state.outputs[0] = variables_[static_cast<std::size_t>(state.counter)];
             break;
@@ -350,7 +402,9 @@ bool Runtime::accepts_flow(std::uint32_t node, std::string_view socket) const {
         case Op::PointerSet: case Op::PointerInterpolate: case Op::AnimationStart: case Op::AnimationStop: case Op::AnimationStopAt:
             return socket == "in";
         case Op::DoN: case Op::MultiGate: case Op::Throttle: return socket == "in" || socket == "reset";
-        case Op::SetDelay: return socket == "in" || socket == "cancel";
+        case Op::SetDelay: case Op::ShowLine: case Op::ShowChoices: return socket == "in" || socket == "cancel";
+        case Op::ShowPrompt: return socket == "in" || socket == "hide";
+        case Op::SceneLoad: case Op::SceneSwitch: case Op::SharedSet: return socket == "in";
         case Op::WaitAll: {
             if (socket == "reset") { return true; }
             for (std::int64_t i = 0; i < state.counter; ++i) { if (socket == std::to_string(i)) { return true; } }
@@ -408,6 +462,8 @@ std::string Runtime::format_log(std::uint32_t node, const std::string& message) 
 void Runtime::activate(std::uint32_t node, std::string_view socket, std::span<const EventArgument> arguments) {
     NodeState& state = states_[node];
     const Node& source = graph_.nodes[node];
+    // after a switch the graph no longer exists
+    if (switched_to_ >= 0) { return; }
     // every activation sees fresh values from the pure nodes it reads
     ++epoch_;
     const double nan = std::numeric_limits<double>::quiet_NaN();
@@ -427,6 +483,132 @@ void Runtime::activate(std::uint32_t node, std::string_view socket, std::span<co
             state.last_call = time_;
             fire(node, "out");
             break;
+
+        case Op::ShowLine: {
+            if (socket == "cancel") {
+                if (line_ && line_->node == node) {
+                    line_.reset();
+                    if (ui_host != nullptr && ui_host->hide_line) { ui_host->hide_line(); }
+                }
+                break;
+            }
+            LineRequest request;
+            request.text = input_or(node, "text", Value::of_int(-1)).as_int();
+            request.speaker = input_or(node, "speaker", Value::of_int(-1)).as_int();
+            const double duration = input(node, "duration").as_float();
+            const bool speaker_known = request.speaker == -1
+                || (ui_ != nullptr && request.speaker >= 0 && static_cast<std::size_t>(request.speaker) < ui_->speakers.size());
+            if (ui_host == nullptr || !ui_host->show_line || !valid_string(request.text) || !speaker_known) { fire(node, "err"); break; }
+            // NaN and non-positive durations mean until the player dismisses the line
+            request.duration = duration > 0 ? duration : 0;
+            // a line on show is replaced, and its `done` never follows
+            line_ = UiRequest{node, request.duration > 0 ? time_ + request.duration : std::numeric_limits<double>::infinity()};
+            ui_host->show_line(request);
+            fire(node, "out");
+            break;
+        }
+
+        case Op::ShowChoices: {
+            if (socket == "cancel") {
+                if (choices_ && choices_->node == node) {
+                    choices_.reset();
+                    if (ui_host != nullptr && ui_host->hide_choices) { ui_host->hide_choices(); }
+                }
+                break;
+            }
+            ChoicesRequest request;
+            request.prompt = input_or(node, "prompt", Value::of_int(-1)).as_int();
+            bool valid = request.prompt == -1 || valid_string(request.prompt), any = false;
+            UiRequest asked{node, 0};
+            for (int slot = 0; slot < 4; ++slot) {
+                request.text[slot] = input_or(node, std::format("text{}", slot), Value::of_int(-1)).as_int();
+                // an empty slot is never enabled, whatever its socket says
+                request.enabled[slot] = request.text[slot] != -1 && input_or(node, std::format("enabled{}", slot), Value::of_bool(true)).as_bool();
+                valid = valid && (request.text[slot] == -1 || valid_string(request.text[slot]));
+                asked.pickable[slot] = request.enabled[slot];
+                any = any || request.enabled[slot];
+            }
+            if (ui_host == nullptr || !ui_host->show_choices || !valid || !any) { fire(node, "err"); break; }
+            const double timeout = input(node, "timeout").as_float();
+            request.timeout = timeout > 0 ? timeout : 0;
+            asked.deadline = request.timeout > 0 ? time_ + request.timeout : std::numeric_limits<double>::infinity();
+            choices_ = asked;
+            set_output(node, "choice", Value::of_int(-1));
+            ui_host->show_choices(request);
+            fire(node, "out");
+            break;
+        }
+
+        case Op::SceneLoad: {
+            const int asset = usable_asset(input_or(node, "asset", Value::of_int(-1)));
+            if (asset < 0) { fire(node, "err"); break; }
+            LoadState& loaded = asset_states_[static_cast<std::size_t>(asset)];
+            if (loaded == LoadState::Loaded) { fire(node, "out"); queue_flow(node, "done"); break; }
+            if (loaded == LoadState::Unloaded) {
+                if (scene_host == nullptr || !scene_host->load_asset) { fire(node, "err"); break; }
+                loaded = LoadState::Loading;
+                load_waiters_.emplace_back(asset, node);
+                // the host may answer from inside this call
+                scene_host->load_asset(asset);
+            } else {
+                load_waiters_.emplace_back(asset, node);
+            }
+            fire(node, "out");
+            break;
+        }
+
+        case Op::SceneSwitch: {
+            // one switch at a time; a second request while one is under way is dropped
+            if (pending_switch_ >= 0) { break; }
+            const int asset = usable_asset(input_or(node, "asset", Value::of_int(-1)));
+            if (asset < 0 || scene_host == nullptr || !scene_host->switch_asset) { fire(node, "err"); break; }
+            LoadState& loaded = asset_states_[static_cast<std::size_t>(asset)];
+            // a host that gives no load function prepares the asset as part of the switch
+            if (loaded == LoadState::Loaded || !scene_host->load_asset) { switch_now(asset); break; }
+            pending_switch_ = asset;
+            switch_node_ = node;
+            switch_ready_ = false;
+            if (loaded == LoadState::Unloaded) {
+                loaded = LoadState::Loading;
+                scene_host->load_asset(asset);
+            }
+            break;
+        }
+
+        case Op::SharedSet: {
+            if (state.counter < 0) { break; }
+            const LinkData::Shared& entry = links_->shared[static_cast<std::size_t>(state.counter)];
+            (*shared_)[{entry.name, entry.kind}] = input(node, "value");
+            fire(node, "out");
+            break;
+        }
+
+        case Op::ShowPrompt: {
+            if (socket == "hide") {
+                if (state.counter >= 0) {
+                    if (ui_host != nullptr && ui_host->hide_prompt) { ui_host->hide_prompt(static_cast<int>(state.counter)); }
+                    state.counter = -1;
+                }
+                break;
+            }
+            const Value target = input(node, "node");
+            const int text = input_or(node, "text", Value::of_int(-1)).as_int(), action = input_or(node, "action", Value::of_int(-1)).as_int();
+            // the ref must name a node of the scene
+            constexpr std::string_view nodes = "/nodes/";
+            std::int64_t scene_node = -1;
+            if (target.pointer && target.pointer->starts_with(nodes) && objects_ != nullptr && objects_->get(*target.pointer)) {
+                const std::string digits = target.pointer->substr(nodes.size());
+                if (!digits.empty() && digits.size() <= 9 && std::ranges::all_of(digits, [](char c) { return c >= '0' && c <= '9'; })) { scene_node = std::stol(digits); }
+            }
+            const bool action_known = action == -1 || (action >= 0 && static_cast<std::size_t>(action) < input_now_.size());
+            if (ui_host == nullptr || !ui_host->show_prompt || scene_node < 0 || !valid_string(text) || !action_known) { fire(node, "err"); break; }
+            // moving the prompt to another node takes it off the one it was on
+            if (state.counter >= 0 && state.counter != scene_node && ui_host->hide_prompt) { ui_host->hide_prompt(static_cast<int>(state.counter)); }
+            state.counter = scene_node;
+            ui_host->show_prompt(static_cast<int>(scene_node), text, action);
+            fire(node, "out");
+            break;
+        }
 
         case Op::InputPressed: case Op::InputReleased:
             // the values of this press or release came with the queued event
@@ -649,6 +831,14 @@ void Runtime::activate(std::uint32_t node, std::string_view socket, std::span<co
 
         case Op::PointerSet: {
             const Value value = input(node, "value");
+            // shared values are the runtime's own and need no object model
+            if (const auto own = resolve_pointer(node); own && shared_of(*own) != nullptr) {
+                const LinkData::Shared& entry = *shared_of(*own);
+                if (entry.kind != value.kind) { fire(node, "err"); break; }
+                (*shared_)[{entry.name, entry.kind}] = value;
+                fire(node, "out");
+                break;
+            }
             const auto pointer = objects_ != nullptr ? resolve_pointer(node) : std::nullopt;
             if (!pointer || !objects_->set(*pointer, value)) { fire(node, "err"); break; }
             pointer_interpolations_.erase(*pointer);
@@ -742,6 +932,101 @@ bool Runtime::send_event(std::string_view id, std::span<const EventArgument> arg
     return true;
 }
 
+bool Runtime::dismiss_line() {
+    if (!line_) { return false; }
+    const std::uint32_t node = line_->node;
+    line_.reset();
+    queue_flow(node, "done");
+    return true;
+}
+
+bool Runtime::choose(int option) {
+    if (!choices_ || option < 0 || option >= 4 || !choices_->pickable[option]) { return false; }
+    const std::uint32_t node = choices_->node;
+    choices_.reset();
+    set_output(node, "choice", Value::of_int(option));
+    queue_flow(node, "chosen");
+    return true;
+}
+
+void Runtime::advance_ui() {
+    if (line_ && time_ >= line_->deadline) {
+        const std::uint32_t node = line_->node;
+        line_.reset();
+        if (ui_host != nullptr && ui_host->hide_line) { ui_host->hide_line(); }
+        queue_flow(node, "done");
+    }
+    if (choices_ && time_ >= choices_->deadline) {
+        const std::uint32_t node = choices_->node;
+        choices_.reset();
+        set_output(node, "choice", Value::of_int(-1));
+        if (ui_host != nullptr && ui_host->hide_choices) { ui_host->hide_choices(); }
+        queue_flow(node, "timeout");
+    }
+}
+
+int Runtime::usable_asset(const Value& index) const {
+    const int asset = index.as_int();
+    if (links_ == nullptr || asset < 0 || static_cast<std::size_t>(asset) >= links_->assets.size()) { return -1; }
+    return links_->assets[static_cast<std::size_t>(asset)].usable ? asset : -1;
+}
+
+bool Runtime::asset_loaded(int asset, bool success) {
+    if (asset < 0 || static_cast<std::size_t>(asset) >= asset_states_.size()) { return false; }
+    asset_states_[static_cast<std::size_t>(asset)] = success ? LoadState::Loaded : LoadState::Unloaded;
+    if (switched_to_ >= 0) { return true; }
+    std::erase_if(load_waiters_, [&](const std::pair<int, std::uint32_t>& waiter) {
+        if (waiter.first != asset) { return false; }
+        queue_flow(waiter.second, success ? "done" : "err");
+        return true;
+    });
+    if (pending_switch_ == asset) {
+        if (success) {
+            // the switch itself happens at the start of the next tick, where the host expects to be called
+            switch_ready_ = true;
+        } else {
+            pending_switch_ = -1;
+            queue_flow(switch_node_, "err");
+        }
+    }
+    return true;
+}
+
+void Runtime::switch_now(int asset) {
+    switched_to_ = asset;
+    pending_switch_ = -1;
+    // nothing of this graph runs again
+    queue_.clear();
+    delays_.clear();
+    interpolations_.clear();
+    pointer_interpolations_.clear();
+    load_waiters_.clear();
+    for (Playback& playback : playbacks_) { playback = Playback{}; }
+    if (line_) { line_.reset(); if (ui_host != nullptr && ui_host->hide_line) { ui_host->hide_line(); } }
+    if (choices_) { choices_.reset(); if (ui_host != nullptr && ui_host->hide_choices) { ui_host->hide_choices(); } }
+    scene_host->switch_asset(asset);
+}
+
+void Runtime::advance_scene() {
+    if (pending_switch_ >= 0 && switch_ready_ && scene_host != nullptr && scene_host->switch_asset) { switch_now(pending_switch_); }
+}
+
+const Value* Runtime::shared_value(std::string_view name) const {
+    if (links_ == nullptr) { return nullptr; }
+    for (const LinkData::Shared& entry : links_->shared) {
+        if (entry.kind != TypeKind::Custom && entry.name == name) { return &shared_->at({entry.name, entry.kind}); }
+    }
+    return nullptr;
+}
+
+bool Runtime::set_shared_value(std::string_view name, const Value& value) {
+    if (links_ == nullptr) { return false; }
+    for (const LinkData::Shared& entry : links_->shared) {
+        if (entry.kind == value.kind && entry.name == name) { (*shared_)[{entry.name, entry.kind}] = value; return true; }
+    }
+    return false;
+}
+
 bool Runtime::input_enabled(std::size_t action) const {
     const auto enabled = objects_ != nullptr ? objects_->get(std::format("/extensions/NRG_interactivity_input/actions/{}/enabled", action)) : std::nullopt;
     return enabled && enabled->as_bool();
@@ -832,7 +1117,44 @@ void Runtime::advance_animations() {
     }
 }
 
+const LinkData::Shared* Runtime::shared_of(std::string_view pointer) const {
+    constexpr std::string_view prefix = "/extensions/NRG_interactivity_scene/shared/", suffix = "/value";
+    if (links_ == nullptr || !pointer.starts_with(prefix) || !pointer.ends_with(suffix) || pointer.size() <= prefix.size() + suffix.size()) { return nullptr; }
+    const std::string_view digits = pointer.substr(prefix.size(), pointer.size() - prefix.size() - suffix.size());
+    std::size_t index = 0;
+    const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), index);
+    if (error != std::errc() || end != digits.data() + digits.size() || index >= links_->shared.size()) { return nullptr; }
+    return links_->shared[index].kind != TypeKind::Custom ? &links_->shared[index] : nullptr;
+}
+
 std::optional<Value> Runtime::own_property(std::string_view pointer) const {
+    if (const LinkData::Shared* entry = shared_of(pointer)) { return shared_->at({entry->name, entry->kind}); }
+    if (pointer == "/extensions/NRG_interactivity_scene/shared.length" && links_ != nullptr) {
+        return Value::of_int(static_cast<std::int32_t>(links_->shared.size()));
+    }
+    constexpr std::string_view ui_prefix = "/extensions/NRG_interactivity_ui/";
+    if (pointer.starts_with(ui_prefix) && ui_ != nullptr) {
+        const std::string_view name = pointer.substr(ui_prefix.size());
+        if (name == "locale") { return Value::of_int(locale); }
+        if (name == "lineActive") { return Value::of_bool(line_.has_value()); }
+        if (name == "choicesActive") { return Value::of_bool(choices_.has_value()); }
+        return std::nullopt;
+    }
+    constexpr std::string_view scene_prefix = "/extensions/NRG_interactivity_scene/assets";
+    if (pointer.starts_with(scene_prefix) && links_ != nullptr) {
+        const std::string_view rest = pointer.substr(scene_prefix.size());
+        if (rest == ".length") { return Value::of_int(static_cast<std::int32_t>(asset_states_.size())); }
+        constexpr std::string_view loaded = "/loaded";
+        if (rest.size() > loaded.size() + 1 && rest.front() == '/' && rest.ends_with(loaded)) {
+            const std::string_view digits = rest.substr(1, rest.size() - loaded.size() - 1);
+            std::size_t index = 0;
+            const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), index);
+            if (error == std::errc() && end == digits.data() + digits.size() && index < asset_states_.size()) {
+                return Value::of_bool(asset_states_[index] == LoadState::Loaded);
+            }
+        }
+        return std::nullopt;
+    }
     constexpr std::string_view animations = "/animations/";
     if (pointer.starts_with(animations)) {
         const std::string_view rest = pointer.substr(animations.size());
@@ -920,6 +1242,9 @@ std::optional<std::string> Runtime::resolve_pointer(std::uint32_t node) {
 }
 
 void Runtime::tick(double delta_seconds) {
+    if (switched_to_ >= 0) { return; }
+    advance_scene();
+    if (switched_to_ >= 0) { return; }
     if (!started_) {
         started_ = true;
         for (std::uint32_t index = 0; index < states_.size(); ++index) {
@@ -939,6 +1264,8 @@ void Runtime::tick(double delta_seconds) {
         queue_flow(node, "done");
     }
 
+    advance_ui();
+
     // input/get reads one state for the whole tick
     input_frame_ = input_now_;
 
@@ -951,6 +1278,7 @@ void Runtime::tick(double delta_seconds) {
     std::vector<QueuedFlow> queue;
     queue.swap(queue_);
     for (const QueuedFlow& item : queue) { activate(item.node, item.socket, item.arguments); }
+    if (switched_to_ >= 0) { return; }
 
     // the value of an interpolation now, and whether it has reached its end
     const auto step = [&](const Interpolation& job, Value& value) {

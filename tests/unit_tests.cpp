@@ -8,6 +8,8 @@
 
 #include <cmath>
 #include <cstdio>
+#include <format>
+#include <memory>
 #include <span>
 #include <string>
 
@@ -441,6 +443,173 @@ void test_input() {
     CHECK(log.size() == 2 && log.back() == "never");
 }
 
+void test_ui() {
+    const std::string asset = R"({"nodes":[{},{}],"extensions":{"NRG_interactivity_ui":{"locales":["en","is"],
+        "strings":[{"text":["Mara","Mara"]},{"text":["You came back.","Þú komst aftur."]},{"text":["Yes"]},{"text":["No","Nei"]}],
+        "speakers":[{"name":0,"node":1},{"name":9}]}}})";
+    const nrgltf::UiData ui = nrgltf::read_ui(asset);
+    CHECK(ui.locales.size() == 2 && ui.strings.size() == 4 && ui.strings[1][1] == "Þú komst aftur." && ui.strings[2][1].empty());
+    CHECK(ui.speakers.size() == 2 && ui.speakers[0].name == 0 && ui.speakers[0].node == 1 && ui.speakers[1].name == -1 && ui.speakers[1].node == -1);
+    CHECK(nrgltf::read_ui("{}").strings.empty());
+
+    // on start: say line 1 as speaker 0 for two seconds, then ask "Yes" / (empty) / "No" (disabled) / "No" and log the answer
+    const std::string ext = R"("extension":"NRG_interactivity_ui",)";
+    const nrgltf::Graph model = nrgltf::read_interactivity(graph(R"("types":[{"signature":"bool"},{"signature":"int"},{"signature":"float"},{"signature":"ref"}],
+        "declarations":[{"op":"event/onStart"},
+            {"op":"ui/showLine",)" + ext + R"("inputValueSockets":{"text":{"type":1},"speaker":{"type":1},"duration":{"type":2}}},
+            {"op":"ui/showChoices",)" + ext + R"("inputValueSockets":{"prompt":{"type":1},"text0":{"type":1},"text1":{"type":1},"text2":{"type":1},"text3":{"type":1},
+                "enabled0":{"type":0},"enabled1":{"type":0},"enabled2":{"type":0},"enabled3":{"type":0},"timeout":{"type":2}},"outputValueSockets":{"choice":{"type":1}}},
+            {"op":"debug/log"},
+            {"op":"ui/showPrompt",)" + ext + R"("inputValueSockets":{"node":{"type":3},"text":{"type":1},"action":{"type":1}}},
+            {"op":"pointer/get"}],
+        "nodes":[{"declaration":0,"flows":{"out":{"node":2}}},
+            {"declaration":5,"configuration":{"pointer":{"value":["/extensions/NRG_interactivity_ui/lineActive"]},"type":{"value":[0]}}},
+            {"declaration":1,"values":{"text":{"type":1,"value":[1]},"speaker":{"type":1,"value":[0]},"duration":{"type":2,"value":[2]}},"flows":{"done":{"node":3},"err":{"node":6}}},
+            {"declaration":2,"values":{"prompt":{"type":1,"value":[-1]},"text0":{"type":1,"value":[2]},"text1":{"type":1,"value":[-1]},"text2":{"type":1,"value":[3]},
+                "text3":{"type":1,"value":[3]},"enabled0":{"type":0,"value":[true]},"enabled1":{"type":0,"value":[true]},"enabled2":{"type":0,"value":[false]},
+                "enabled3":{"type":0,"value":[true]},"timeout":{"type":2,"value":[5]}},"flows":{"chosen":{"node":4},"timeout":{"node":4},"err":{"node":6}}},
+            {"declaration":3,"configuration":{"message":{"value":["picked {c}, line {a}"]}},"values":{"c":{"node":3,"socket":"choice"},"a":{"node":1,"socket":"value"}},"flows":{"out":{"node":5}}},
+            {"declaration":4,"values":{"node":{"type":3,"value":["/nodes/1"]},"text":{"type":1,"value":[2]},"action":{"type":1,"value":[-1]}},"flows":{"err":{"node":6}}},
+            {"declaration":3,"configuration":{"message":{"value":["err"]}}}])"));
+
+    std::vector<std::string> shown;
+    nrgltf::UiHost host;
+    host.show_line = [&](const nrgltf::LineRequest& line) { shown.push_back(std::format("line {} by {} for {}", line.text, line.speaker, line.duration)); };
+    host.hide_line = [&] { shown.emplace_back("hide line"); };
+    host.show_choices = [&](const nrgltf::ChoicesRequest& choices) {
+        shown.push_back(std::format("ask {} {}{}{}{} for {}", choices.text[3], choices.enabled[0], choices.enabled[1], choices.enabled[2], choices.enabled[3], choices.timeout));
+    };
+    host.hide_choices = [&] { shown.emplace_back("hide choices"); };
+    host.show_prompt = [&](int node, int text, int action) { shown.push_back(std::format("prompt {} {} {}", node, text, action)); };
+
+    nrgltf::Scene scene(nrgltf::read_scene(asset));
+    const auto play = [&](bool with_host) {
+        shown.clear();
+        auto runtime = std::make_unique<nrgltf::Runtime>(model, &scene, std::span<const nrgltf::Animation>(), &ui);
+        if (with_host) { runtime->ui_host = &host; }
+        return runtime;
+    };
+    std::vector<std::string> log;
+    const auto listen = [&](nrgltf::Runtime& runtime) { log.clear(); runtime.on_log = [&](int, std::string_view message) { log.emplace_back(message); }; };
+
+    // the line times out, the player picks the last option
+    auto runtime = play(true);
+    listen(*runtime);
+    runtime->tick(0);
+    CHECK(shown == std::vector<std::string>({"line 1 by 0 for 2"}));
+    CHECK(!runtime->choose(0));
+    runtime->tick(1);
+    runtime->tick(1);
+    CHECK(shown.size() == 3 && shown[1] == "hide line" && shown[2] == "ask 3 truefalsefalsetrue for 5");
+    // empty, disabled and out-of-range slots cannot be picked
+    CHECK(!runtime->choose(1) && !runtime->choose(2) && !runtime->choose(4) && !runtime->dismiss_line());
+    CHECK(runtime->choose(3) && !runtime->choose(3));
+    runtime->tick(0.1);
+    CHECK(log == std::vector<std::string>({"picked 3, line false"}));
+    CHECK(shown.size() == 4 && shown[3] == "prompt 1 2 -1");
+
+    // the player dismisses the line early, then lets the question time out
+    runtime = play(true);
+    listen(*runtime);
+    runtime->tick(0);
+    CHECK(runtime->dismiss_line());
+    runtime->tick(0.1);
+    runtime->tick(5);
+    runtime->tick(0.1);
+    CHECK(shown.size() == 4 && shown[1].starts_with("ask") && shown[2] == "hide choices");
+    CHECK(log == std::vector<std::string>({"picked -1, line false"}));
+
+    // with nobody to show it, the request cannot start
+    runtime = play(false);
+    listen(*runtime);
+    runtime->tick(0);
+    CHECK(log == std::vector<std::string>({"err"}) && shown.empty());
+}
+
+void test_linked_assets() {
+    const std::string asset = R"({"extensions":{"NRG_interactivity_scene":{
+        "assets":[{"uri":"rooms/b.glb","name":"B"},{"uri":"https://example.com/c.glb"},{"uri":"/abs.glb"},{}],
+        "shared":[{"name":"visits","signature":"int","value":[2]},{"name":"where","signature":"ref"},{"name":"flag","signature":"bool"},
+                  {"name":"spot","signature":"float2","value":[1]}]}}})";
+    const nrgltf::LinkData links = nrgltf::read_links(asset);
+    CHECK(links.assets.size() == 4 && links.assets[0].usable && links.assets[0].name == "B" && !links.assets[1].usable && !links.assets[2].usable && !links.assets[3].usable);
+    CHECK(links.shared.size() == 4 && links.shared[0].kind == nrgltf::TypeKind::Int && links.shared[0].initial.as_int() == 2);
+    CHECK(links.shared[1].kind == nrgltf::TypeKind::Custom && links.shared[2].kind == nrgltf::TypeKind::Bool && !links.shared[2].initial.as_bool());
+    // an initial value of the wrong size is not applied
+    CHECK(links.shared[3].kind == nrgltf::TypeKind::Float2 && std::isnan(links.shared[3].initial.n[0]));
+    CHECK(nrgltf::read_links("{}").assets.empty());
+
+    // on start: count a visit, preload asset 0, log, then switch to it
+    const std::string ext = R"("extension":"NRG_interactivity_scene",)";
+    const nrgltf::Graph model = nrgltf::read_interactivity(graph(R"("types":[{"signature":"bool"},{"signature":"int"}],
+        "declarations":[{"op":"event/onStart"},
+            {"op":"scene/load",)" + ext + R"("inputValueSockets":{"asset":{"type":1}}},
+            {"op":"scene/switch",)" + ext + R"("inputValueSockets":{"asset":{"type":1}}},
+            {"op":"scene/getShared",)" + ext + R"("outputValueSockets":{"value":{"type":1}}},
+            {"op":"scene/setShared",)" + ext + R"("inputValueSockets":{"value":{"type":1}}},
+            {"op":"debug/log"},{"op":"math/add"},{"op":"pointer/get"},{"op":"pointer/set"}],
+        "nodes":[{"declaration":3,"configuration":{"shared":{"value":[0]}}},
+            {"declaration":6,"values":{"a":{"node":0,"socket":"value"},"b":{"type":1,"value":[1]}}},
+            {"declaration":7,"configuration":{"pointer":{"value":["/extensions/NRG_interactivity_scene/assets/0/loaded"]},"type":{"value":[0]}}},
+            {"declaration":7,"configuration":{"pointer":{"value":["/extensions/NRG_interactivity_scene/shared/2/value"]},"type":{"value":[0]}}},
+            {"declaration":0,"flows":{"out":{"node":5}}},
+            {"declaration":4,"configuration":{"shared":{"value":[0]}},"values":{"value":{"node":1,"socket":"value"}},"flows":{"out":{"node":6}}},
+            {"declaration":8,"configuration":{"pointer":{"value":["/extensions/NRG_interactivity_scene/shared/2/value"]},"type":{"value":[0]}},
+             "values":{"value":{"type":0,"value":[true]}},"flows":{"out":{"node":7},"err":{"node":10}}},
+            {"declaration":1,"values":{"asset":{"type":1,"value":[0]}},"flows":{"done":{"node":8},"err":{"node":10}}},
+            {"declaration":5,"configuration":{"message":{"value":["loaded {l}, visits {v}, flag {m}"]}},
+             "values":{"l":{"node":2,"socket":"value"},"v":{"node":0,"socket":"value"},"m":{"node":3,"socket":"value"}},"flows":{"out":{"node":9}}},
+            {"declaration":2,"values":{"asset":{"type":1,"value":[0]}},"flows":{"err":{"node":10}}},
+            {"declaration":5,"configuration":{"message":{"value":["err"]}}}])"));
+
+    std::vector<std::string> asked, log;
+    nrgltf::SceneHost host;
+    host.load_asset = [&](int index) { asked.push_back(std::format("load {}", index)); };
+    host.switch_asset = [&](int index) { asked.push_back(std::format("switch {}", index)); };
+    nrgltf::SharedValues session;
+    const auto play = [&] {
+        asked.clear();
+        log.clear();
+        auto runtime = std::make_unique<nrgltf::Runtime>(model, nullptr, std::span<const nrgltf::Animation>(), nullptr, &links, &session);
+        runtime->scene_host = &host;
+        runtime->on_log = [&](int, std::string_view message) { log.emplace_back(message); };
+        return runtime;
+    };
+
+    auto runtime = play();
+    CHECK(runtime->shared_value("visits")->as_int() == 2 && !runtime->shared_value("where") && !runtime->shared_value("nope"));
+    runtime->tick(0);
+    CHECK(asked == std::vector<std::string>({"load 0"}) && log.empty() && runtime->switched_to() == -1);
+    runtime->tick(1);
+    CHECK(log.empty() && !runtime->asset_loaded(9, true) && runtime->asset_loaded(0, true));
+    runtime->tick(0.1);
+    // the flag was written through its pointer, the count through the operations
+    CHECK(log == std::vector<std::string>({"loaded true, visits 3, flag true"}));
+    CHECK(asked.size() == 2 && asked[1] == "switch 0" && runtime->switched_to() == 0);
+    runtime->tick(1);
+    CHECK(log.size() == 1 && asked.size() == 2);
+
+    // the next graph of the session finds the count where the last one left it; here loading fails
+    runtime = play();
+    CHECK(runtime->shared_value("visits")->as_int() == 3);
+    CHECK(!runtime->set_shared_value("visits", nrgltf::Value::of_bool(true)) && runtime->set_shared_value("visits", nrgltf::Value::of_int(10)));
+    runtime->tick(0);
+    CHECK(runtime->asset_loaded(0, false));
+    runtime->tick(0.1);
+    CHECK(log == std::vector<std::string>({"err"}) && runtime->switched_to() == -1 && runtime->shared_value("visits")->as_int() == 11);
+
+    // a host that answers from inside the call, and one that cannot load at all
+    host.load_asset = [&](int index) { runtime->asset_loaded(index, true); };
+    runtime = play();
+    runtime->tick(0);
+    runtime->tick(0.1);
+    CHECK(log.size() == 1 && log[0].starts_with("loaded true, visits 12") && asked == std::vector<std::string>({"switch 0"}));
+    host.load_asset = nullptr;
+    runtime = play();
+    runtime->tick(0);
+    CHECK(log == std::vector<std::string>({"err"}) && asked.empty());
+}
+
 int main() {
     test_templates();
     test_operations();
@@ -456,6 +625,8 @@ int main() {
     test_animation_data();
     test_animation_playback();
     test_input();
+    test_ui();
+    test_linked_assets();
     if (failures == 0) { std::printf("all unit tests passed\n"); }
     return failures == 0 ? 0 : 1;
 }
