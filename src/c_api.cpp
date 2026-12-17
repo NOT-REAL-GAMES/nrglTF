@@ -2,14 +2,18 @@
 #include "nrgltf/nrgltf.h"
 
 #include "graph.hpp"
+#include "runtime.hpp"
+#include "scene.hpp"
 
 #include <fstream>
 #include <iterator>
 #include <memory>
 #include <new>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #define NRGLTF_STRINGIFY_(x) #x
 #define NRGLTF_STRINGIFY(x) NRGLTF_STRINGIFY_(x)
@@ -18,9 +22,31 @@ struct nrgltf_asset {
     nrgltf_interactivity_status status = NRGLTF_INTERACTIVITY_NONE;
     std::string error;
     nrgltf::Graph graph;
+    std::vector<nrgltf::SceneNode> nodes;
+};
+
+struct nrgltf_runtime {
+    explicit nrgltf_runtime(const nrgltf_asset& asset) : objects(asset.nodes), runtime(asset.graph, &objects) {}
+    nrgltf::Scene objects;
+    nrgltf::Runtime runtime;
+    nrgltf_event_callback event_callback = nullptr;
+    void* event_user = nullptr;
+    nrgltf_log_callback log_callback = nullptr;
+    void* log_user = nullptr;
+    /** Keeps the pointer of the value last returned by nrgltf_runtime_get_variable alive. */
+    std::string returned_pointer;
 };
 
 namespace {
+
+nrgltf_value to_c(const nrgltf::Value& value) {
+    nrgltf_value result{};
+    result.type = static_cast<nrgltf_type>(value.kind);
+    const std::size_t count = nrgltf::component_count(value.kind);
+    for (std::size_t i = 0; i < count; ++i) { result.numbers[i] = value.n[i]; }
+    result.pointer = value.pointer ? value.pointer->c_str() : nullptr;
+    return result;
+}
 
 const nrgltf::Graph* valid_graph(const nrgltf_asset* asset) {
     return asset != nullptr && asset->status == NRGLTF_INTERACTIVITY_VALID ? &asset->graph : nullptr;
@@ -41,6 +67,8 @@ const char* nrgltf_result_string(nrgltf_result result) {
         case NRGLTF_ERROR_IO: return "the file could not be read";
         case NRGLTF_ERROR_NOT_GLTF: return "the data is not a glTF asset";
         case NRGLTF_ERROR_OUT_OF_MEMORY: return "out of memory";
+        case NRGLTF_ERROR_NO_GRAPH: return "the asset has no valid interactivity graph";
+        case NRGLTF_ERROR_INTERNAL: return "internal error";
     }
     return "unknown result";
 }
@@ -54,7 +82,9 @@ nrgltf_result nrgltf_asset_load_memory(const void* data, size_t size, nrgltf_ass
         auto loaded = std::make_unique<nrgltf_asset>();
         std::optional<std::string> extension;
         try {
-            extension = nrgltf::find_interactivity_extension(nrgltf::gltf_json_of({static_cast<const char*>(data), size}));
+            const std::string_view json = nrgltf::gltf_json_of({static_cast<const char*>(data), size});
+            extension = nrgltf::find_interactivity_extension(json);
+            loaded->nodes = nrgltf::read_scene_nodes(json);
         } catch (const std::invalid_argument&) {
             return NRGLTF_ERROR_NOT_GLTF;
         }
@@ -121,6 +151,101 @@ const char* nrgltf_graph_declaration_extension(const nrgltf_asset* asset, size_t
 size_t nrgltf_graph_node_declaration(const nrgltf_asset* asset, size_t node) {
     const auto* g = valid_graph(asset);
     return g != nullptr && node < g->nodes.size() ? g->nodes[node].declaration : 0;
+}
+
+const char* nrgltf_graph_variable_name(const nrgltf_asset* asset, size_t variable) {
+    const auto* g = valid_graph(asset);
+    if (g == nullptr || variable >= g->variables.size() || g->variables[variable].name.empty()) { return nullptr; }
+    return g->variables[variable].name.c_str();
+}
+
+const char* nrgltf_graph_event_id(const nrgltf_asset* asset, size_t event) {
+    const auto* g = valid_graph(asset);
+    if (g == nullptr || event >= g->events.size() || g->events[event].id.empty()) { return nullptr; }
+    return g->events[event].id.c_str();
+}
+
+nrgltf_result nrgltf_runtime_create(const nrgltf_asset* asset, nrgltf_runtime** runtime) {
+    if (runtime == nullptr) { return NRGLTF_ERROR_INVALID_ARGUMENT; }
+    *runtime = nullptr;
+    if (asset == nullptr) { return NRGLTF_ERROR_INVALID_ARGUMENT; }
+    if (valid_graph(asset) == nullptr) { return NRGLTF_ERROR_NO_GRAPH; }
+    try {
+        auto created = std::make_unique<nrgltf_runtime>(*asset);
+        nrgltf_runtime* self = created.get();
+        // callbacks may throw nothing: they are C functions
+        created->runtime.on_event = [self](const nrgltf::Event& event, std::span<const nrgltf::EventArgument> arguments) {
+            if (self->event_callback == nullptr) { return; }
+            std::vector<std::string> ids;
+            std::vector<const char*> id_pointers;
+            std::vector<nrgltf_value> values;
+            for (const nrgltf::EventArgument& argument : arguments) { ids.emplace_back(argument.id); values.push_back(to_c(argument.value)); }
+            for (const std::string& id : ids) { id_pointers.push_back(id.c_str()); }
+            self->event_callback(self->event_user, event.id.c_str(), id_pointers.data(), values.data(), values.size());
+        };
+        created->runtime.on_log = [self](int severity, std::string_view message) {
+            if (self->log_callback != nullptr) { self->log_callback(self->log_user, severity, std::string(message).c_str()); }
+        };
+        *runtime = created.release();
+        return NRGLTF_SUCCESS;
+    } catch (const std::bad_alloc&) {
+        return NRGLTF_ERROR_OUT_OF_MEMORY;
+    } catch (...) {
+        return NRGLTF_ERROR_INTERNAL;
+    }
+}
+
+void nrgltf_runtime_destroy(nrgltf_runtime* runtime) { delete runtime; }
+
+void nrgltf_runtime_set_event_callback(nrgltf_runtime* runtime, nrgltf_event_callback callback, void* user) {
+    if (runtime != nullptr) { runtime->event_callback = callback; runtime->event_user = user; }
+}
+
+void nrgltf_runtime_set_log_callback(nrgltf_runtime* runtime, nrgltf_log_callback callback, void* user) {
+    if (runtime != nullptr) { runtime->log_callback = callback; runtime->log_user = user; }
+}
+
+nrgltf_result nrgltf_runtime_tick(nrgltf_runtime* runtime, double delta_seconds) {
+    if (runtime == nullptr || !(delta_seconds >= 0)) { return NRGLTF_ERROR_INVALID_ARGUMENT; }
+    try {
+        runtime->runtime.tick(delta_seconds);
+        return NRGLTF_SUCCESS;
+    } catch (const std::bad_alloc&) {
+        return NRGLTF_ERROR_OUT_OF_MEMORY;
+    } catch (...) {
+        return NRGLTF_ERROR_INTERNAL;
+    }
+}
+
+double nrgltf_runtime_time(const nrgltf_runtime* runtime) { return runtime != nullptr ? runtime->runtime.time() : 0.0; }
+
+nrgltf_result nrgltf_runtime_get_variable(nrgltf_runtime* runtime, size_t variable, nrgltf_value* value) {
+    if (runtime == nullptr || value == nullptr || variable >= runtime->runtime.variables().size()) { return NRGLTF_ERROR_INVALID_ARGUMENT; }
+    try {
+        const nrgltf::Value& current = runtime->runtime.variables()[variable];
+        *value = to_c(current);
+        if (current.pointer) {
+            runtime->returned_pointer = *current.pointer;
+            value->pointer = runtime->returned_pointer.c_str();
+        }
+        return NRGLTF_SUCCESS;
+    } catch (...) {
+        return NRGLTF_ERROR_OUT_OF_MEMORY;
+    }
+}
+
+size_t nrgltf_runtime_scene_node_count(const nrgltf_runtime* runtime) { return runtime != nullptr ? runtime->objects.nodes().size() : 0; }
+
+nrgltf_result nrgltf_runtime_get_scene_node_transform(const nrgltf_runtime* runtime, size_t node, double translation[3], double rotation[4],
+                                                      double scale[3]) {
+    if (runtime == nullptr || node >= runtime->objects.nodes().size()) { return NRGLTF_ERROR_INVALID_ARGUMENT; }
+    const nrgltf::NodeTransform& transform = runtime->objects.nodes()[node].transform;
+    for (int i = 0; i < 3; ++i) {
+        if (translation != nullptr) { translation[i] = transform.translation[i]; }
+        if (scale != nullptr) { scale[i] = transform.scale[i]; }
+    }
+    for (int i = 0; rotation != nullptr && i < 4; ++i) { rotation[i] = transform.rotation[i]; }
+    return NRGLTF_SUCCESS;
 }
 
 size_t nrgltf_operation_count(void) { return nrgltf::operations().size(); }

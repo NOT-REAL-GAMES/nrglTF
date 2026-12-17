@@ -17,6 +17,82 @@ static const char kValid[] =
 static const char kRejected[] =
     "{\"asset\":{\"version\":\"2.0\"},\"extensions\":{\"KHR_interactivity\":{\"graphs\":[{\"declarations\":[{\"op\":\"math/nope\"}]}]}}}";
 
+/*
+ * On start: move node 1 to (1, 2, 3), set variable "count" to 2 + 3, then send the event "done"
+ * with that variable as its value "total".
+ */
+static const char kRunnable[] =
+    "{\"nodes\":[{},{\"translation\":[9,9,9]}],\"extensions\":{\"KHR_interactivity\":{\"graphs\":[{"
+    "\"types\":[{\"signature\":\"int\"},{\"signature\":\"float3\"}],"
+    "\"variables\":[{\"type\":0,\"value\":[0],\"name\":\"count\"}],"
+    "\"events\":[{\"id\":\"done\",\"values\":{\"total\":{\"type\":0}}}],"
+    "\"declarations\":[{\"op\":\"event/onStart\"},{\"op\":\"math/add\"},{\"op\":\"variable/set\"},{\"op\":\"variable/get\"},"
+    "{\"op\":\"event/send\"},{\"op\":\"pointer/set\"}],"
+    "\"nodes\":["
+    "{\"declaration\":1,\"values\":{\"a\":{\"type\":0,\"value\":[2]},\"b\":{\"type\":0,\"value\":[3]}}},"
+    "{\"declaration\":3,\"configuration\":{\"variable\":{\"value\":[0]}}},"
+    "{\"declaration\":0,\"flows\":{\"out\":{\"node\":3}}},"
+    "{\"declaration\":5,\"configuration\":{\"pointer\":{\"value\":[\"/nodes/[index]/translation\"]},\"type\":{\"value\":[1]}},"
+    "\"values\":{\"index\":{\"type\":0,\"value\":[1]},\"value\":{\"type\":1,\"value\":[1,2,3]}},\"flows\":{\"out\":{\"node\":4}}},"
+    "{\"declaration\":2,\"configuration\":{\"variables\":{\"value\":[0]}},\"values\":{\"0\":{\"node\":0,\"socket\":\"value\"}},"
+    "\"flows\":{\"out\":{\"node\":5}}},"
+    "{\"declaration\":4,\"configuration\":{\"event\":{\"value\":[0]}},\"values\":{\"total\":{\"node\":1,\"socket\":\"value\"}}}"
+    "]}]}}}";
+
+static int events_seen = 0;
+static double event_total = 0;
+
+static void on_event(void* user, const char* event_id, const char* const* value_ids, const nrgltf_value* values, size_t value_count) {
+    CHECK(user == &events_seen);
+    CHECK(strcmp(event_id, "done") == 0);
+    CHECK(value_count == 1 && strcmp(value_ids[0], "total") == 0 && values[0].type == NRGLTF_TYPE_INT);
+    if (value_count == 1) { event_total = values[0].numbers[0]; }
+    ++events_seen;
+}
+
+static void test_runtime(void) {
+    nrgltf_asset* asset = NULL;
+    nrgltf_runtime* runtime = NULL;
+    nrgltf_value value;
+    double translation[3] = {0, 0, 0}, rotation[4] = {0, 0, 0, 0};
+
+    CHECK(nrgltf_asset_load_memory(kRunnable, sizeof kRunnable - 1, &asset) == NRGLTF_SUCCESS);
+    CHECK(nrgltf_asset_interactivity_status(asset) == NRGLTF_INTERACTIVITY_VALID);
+    if (nrgltf_asset_interactivity_status(asset) != NRGLTF_INTERACTIVITY_VALID) { printf("%s\n", nrgltf_asset_interactivity_error(asset)); }
+    CHECK(strcmp(nrgltf_graph_variable_name(asset, 0), "count") == 0 && nrgltf_graph_variable_name(asset, 1) == NULL);
+    CHECK(strcmp(nrgltf_graph_event_id(asset, 0), "done") == 0 && nrgltf_graph_event_id(asset, 1) == NULL);
+
+    CHECK(nrgltf_runtime_create(asset, &runtime) == NRGLTF_SUCCESS && runtime != NULL);
+    nrgltf_runtime_set_event_callback(runtime, on_event, &events_seen);
+    CHECK(nrgltf_runtime_scene_node_count(runtime) == 2);
+    CHECK(nrgltf_runtime_get_variable(runtime, 0, &value) == NRGLTF_SUCCESS && value.type == NRGLTF_TYPE_INT && value.numbers[0] == 0);
+    CHECK(nrgltf_runtime_get_scene_node_transform(runtime, 1, translation, NULL, NULL) == NRGLTF_SUCCESS && translation[0] == 9);
+
+    CHECK(nrgltf_runtime_tick(runtime, 0.5) == NRGLTF_SUCCESS);
+    CHECK(nrgltf_runtime_time(runtime) == 0.0);
+    CHECK(events_seen == 1 && event_total == 5);
+    CHECK(nrgltf_runtime_get_variable(runtime, 0, &value) == NRGLTF_SUCCESS && value.numbers[0] == 5 && value.pointer == NULL);
+    CHECK(nrgltf_runtime_get_scene_node_transform(runtime, 1, translation, rotation, NULL) == NRGLTF_SUCCESS);
+    CHECK(translation[0] == 1 && translation[1] == 2 && translation[2] == 3 && rotation[3] == 1);
+
+    /* onStart runs once */
+    CHECK(nrgltf_runtime_tick(runtime, 0.5) == NRGLTF_SUCCESS);
+    CHECK(nrgltf_runtime_time(runtime) == 0.5 && events_seen == 1);
+
+    CHECK(nrgltf_runtime_tick(runtime, -1.0) == NRGLTF_ERROR_INVALID_ARGUMENT);
+    CHECK(nrgltf_runtime_tick(NULL, 0.0) == NRGLTF_ERROR_INVALID_ARGUMENT);
+    CHECK(nrgltf_runtime_get_variable(runtime, 1, &value) == NRGLTF_ERROR_INVALID_ARGUMENT);
+    CHECK(nrgltf_runtime_get_scene_node_transform(runtime, 2, translation, NULL, NULL) == NRGLTF_ERROR_INVALID_ARGUMENT);
+    nrgltf_runtime_destroy(runtime);
+    nrgltf_asset_destroy(asset);
+
+    /* an asset without a valid graph has nothing to run */
+    CHECK(nrgltf_asset_load_memory("{\"asset\":{}}", 12, &asset) == NRGLTF_SUCCESS);
+    CHECK(nrgltf_runtime_create(asset, &runtime) == NRGLTF_ERROR_NO_GRAPH && runtime == NULL);
+    nrgltf_asset_destroy(asset);
+    nrgltf_runtime_destroy(NULL);
+}
+
 int main(void) {
     nrgltf_asset* asset = NULL;
 
@@ -52,6 +128,8 @@ int main(void) {
     CHECK(nrgltf_asset_load_file("/nonexistent/file.glb", &asset) == NRGLTF_ERROR_IO && asset == NULL);
     CHECK(nrgltf_asset_interactivity_status(NULL) == NRGLTF_INTERACTIVITY_NONE);
     nrgltf_asset_destroy(NULL);
+
+    test_runtime();
 
     if (failures == 0) { printf("C API test passed\n"); }
     return failures == 0 ? 0 : 1;

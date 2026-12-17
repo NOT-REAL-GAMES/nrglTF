@@ -1,0 +1,16 @@
+# Test assets that nrglTF does not pass yet, one name per line as in the assets' index files.
+# Each needs a part of the glTF Object Model that is not built yet: animations, cameras,
+# lights, materials, morph target weights or the asset's capabilities.
+animation/start
+animation/start_playback_modes
+animation/state
+animation/stop
+animation/stop_and_stopAt_edge_cases
+animation/stopAt
+pointer/AssetCapabilities_GetTests
+pointer/CoreReadOnlyPointers_GetTests
+pointer/activeCamera
+pointer/get_light_type_pointers
+pointer/get_set_morphtargets
+pointer/set_and_get
+pointer/set_edge_cases

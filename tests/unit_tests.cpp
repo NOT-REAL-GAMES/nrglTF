@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "graph.hpp"
+#include "math_ops.hpp"
+#include "runtime.hpp"
+#include "scene.hpp"
 #include "templates.hpp"
 
+#include <cmath>
 #include <cstdio>
+#include <span>
 #include <string>
 
 namespace {
@@ -175,6 +180,112 @@ void test_container() {
 
 }  // namespace
 
+nrgltf::Value pure(const char* op, std::initializer_list<nrgltf::Value> inputs) {
+    const std::vector<nrgltf::Value> in(inputs);
+    nrgltf::Value out[4];
+    nrgltf::find_pure_function(op)(in, std::span<nrgltf::Value>(out));
+    return out[0];
+}
+
+void test_math() {
+    using nrgltf::Value;
+    CHECK(nrgltf::find_pure_function("math/nope") == nullptr);
+    // int arithmetic wraps to 32 bits; division by zero gives 0
+    CHECK(pure("math/add", {Value::of_int(2147483647), Value::of_int(1)}).as_int() == -2147483647 - 1);
+    CHECK(pure("math/mul", {Value::of_int(65536), Value::of_int(65536)}).as_int() == 0);
+    CHECK(pure("math/div", {Value::of_int(7), Value::of_int(0)}).as_int() == 0);
+    CHECK(pure("math/div", {Value::of_int(-7), Value::of_int(2)}).as_int() == -3);
+    CHECK(pure("math/add", {Value::of_float(0.5), Value::of_float(0.25)}).as_float() == 0.75);
+    CHECK(std::isinf(pure("math/div", {Value::of_float(1), Value::of_float(0)}).as_float()));
+    // rounding is half away from zero
+    CHECK(pure("math/round", {Value::of_float(-2.5)}).as_float() == -3);
+    CHECK(pure("math/round", {Value::of_float(2.5)}).as_float() == 3);
+    CHECK(pure("math/lt", {Value::of_float(1), Value::of_float(2)}).as_bool());
+    CHECK(!pure("math/eq", {Value::of_float(std::nan("")), Value::of_float(std::nan(""))}).as_bool());
+    CHECK(pure("type/floatToInt", {Value::of_float(-2.9)}).as_int() == -2);
+    CHECK(pure("ref/eq", {Value::of_ref(std::nullopt), Value::of_ref(std::nullopt)}).as_bool());
+    CHECK(!pure("ref/eq", {Value::of_ref("/nodes/0"), Value::of_ref("/meshes/0")}).as_bool());
+    CHECK(std::isnan(Value::default_of(nrgltf::TypeKind::Float3).n[2]));
+    CHECK(Value::default_of(nrgltf::TypeKind::Int).as_int() == 0);
+}
+
+void test_scene() {
+    nrgltf::Scene scene(nrgltf::read_scene_nodes(
+        R"({"nodes":[{"children":[1],"translation":[1,0,0],"scale":[2,2,2]},{"mesh":3,"translation":[0,1,0]},)"
+        R"({"matrix":[1,0,0,0, 0,1,0,0, 0,0,1,0, 4,5,6,1]}]})"));
+    CHECK(scene.nodes().size() == 3);
+    CHECK(scene.get("/nodes.length")->as_int() == 3);
+    CHECK(scene.get("/nodes/1/translation")->n[1] == 1);
+    CHECK(scene.get("/nodes/2/translation")->n[2] == 6);
+    CHECK(*scene.get("/nodes/1/mesh")->pointer == "/meshes/3");
+    CHECK(!scene.get("/nodes/0/mesh"));
+    CHECK(*scene.get("/nodes/0/children/0")->pointer == "/nodes/1");
+    CHECK(scene.get("/nodes/0/children.length")->as_int() == 1);
+    CHECK(!scene.get("/nodes/0/children/1") && !scene.get("/nodes/3/translation") && !scene.get("/nodes/01/translation"));
+    // a child's global matrix carries its parent's translation and scale
+    const auto global = scene.get("/nodes/1/globalMatrix");
+    CHECK(global && global->kind == nrgltf::TypeKind::Float4x4 && global->n[12] == 1 && global->n[13] == 2 && global->n[0] == 2);
+
+    nrgltf::Value moved = nrgltf::Value::default_of(nrgltf::TypeKind::Float3);
+    moved.n = {7, 8, 9};
+    CHECK(scene.set("/nodes/1/translation", moved) && scene.get("/nodes/1/translation")->n[0] == 7);
+    // wrong type, read-only and unknown properties are refused
+    CHECK(!scene.set("/nodes/1/rotation", moved) && !scene.set("/nodes/1/globalMatrix", moved) && !scene.set("/nodes/9/scale", moved));
+    CHECK(!scene.set("/materials/0/emissiveFactor", moved));
+}
+
+/** Ticks a graph for the given number of 0.1 second steps and returns the log lines it wrote. */
+std::vector<std::string> run(const std::string& extension, int ticks, nrgltf::ObjectModel* objects = nullptr) {
+    const nrgltf::Graph graph = nrgltf::read_interactivity(extension);
+    nrgltf::Runtime runtime(graph, objects);
+    std::vector<std::string> log;
+    runtime.on_log = [&](int, std::string_view message) { log.emplace_back(message); };
+    for (int i = 0; i < ticks; ++i) { runtime.tick(0.1); }
+    return log;
+}
+
+void test_runtime() {
+    const std::string declarations = R"(,"declarations":[{"op":"event/onStart"},{"op":"debug/log"},{"op":"flow/for"},{"op":"flow/setDelay"},)"
+        R"({"op":"flow/sequence"},{"op":"pointer/set"},{"op":"pointer/get"},{"op":"math/quatFromAngles"}],)";
+    // a loop logs its index for each pass, then once more when it has completed
+    auto log = run(graph(kTypes + declarations + R"("nodes":[
+        {"declaration":0,"flows":{"out":{"node":1}}},
+        {"declaration":2,"values":{"startIndex":{"type":1,"value":[0]},"endIndex":{"type":1,"value":[3]}},
+         "flows":{"loopBody":{"node":2},"completed":{"node":2}}},
+        {"declaration":1,"configuration":{"message":{"value":["i={i}"]}},"values":{"i":{"node":1,"socket":"index"}}}])"), 1);
+    CHECK(log == std::vector<std::string>({"i=0", "i=1", "i=2", "i=3"}));
+
+    // a sequence runs its flows in the order of their names; a delay continues in a later tick
+    const std::string delayed = graph(kTypes + declarations + R"("nodes":[
+        {"declaration":0,"flows":{"out":{"node":1}}},
+        {"declaration":4,"flows":{"b":{"node":3},"a":{"node":2}}},
+        {"declaration":3,"values":{"duration":{"type":2,"value":[0.25]}},"flows":{"done":{"node":4}}},
+        {"declaration":1,"configuration":{"message":{"value":["now"]}}},
+        {"declaration":1,"configuration":{"message":{"value":["later"]}}}])");
+    CHECK(run(delayed, 3) == std::vector<std::string>({"now"}));
+    CHECK(run(delayed, 5) == std::vector<std::string>({"now", "later"}));
+
+    // pointer/set takes `err` when nothing resolves the pointer and `out` when the scene does
+    const std::string pointers = graph(kTypes + declarations + R"("nodes":[
+        {"declaration":0,"flows":{"out":{"node":1}}},
+        {"declaration":5,"configuration":{"pointer":{"value":["/nodes/{node}/translation"]},"type":{"value":[3]}},
+         "values":{"node":{"type":4,"value":["/nodes/0"]},"value":{"type":3,"value":[1,2,3]}},"flows":{"out":{"node":3},"err":{"node":4}}},
+        {"declaration":6,"configuration":{"pointer":{"value":["/nodes/0/translation"]},"type":{"value":[3]}}},
+        {"declaration":1,"configuration":{"message":{"value":["set {v} {ok}"]}},"values":{"v":{"node":2,"socket":"value"},"ok":{"node":2,"socket":"isValid"}}},
+        {"declaration":1,"configuration":{"message":{"value":["err"]}}}])");
+    CHECK(run(pointers, 1) == std::vector<std::string>({"err"}));
+    nrgltf::Scene scene(nrgltf::read_scene_nodes(R"({"nodes":[{}]})"));
+    CHECK(run(pointers, 1, &scene) == std::vector<std::string>({"set [1, 2, 3] true"}));
+
+    // an unknown rotation order falls back to yxz; a quarter turn about x alone is the same in any order
+    log = run(graph(R"("types":[{"signature":"float"},{"signature":"float4"}],"declarations":[{"op":"event/onStart"},{"op":"debug/log"},{"op":"math/quatFromAngles"},{"op":"math/extract4"}],"nodes":[
+        {"declaration":2,"configuration":{"order":{"value":["XYZ"]}},"values":{"x":{"type":0,"value":[3.141592653589793]},"y":{"type":0,"value":[0]},"z":{"type":0,"value":[0]}}},
+        {"declaration":3,"values":{"a":{"node":0,"socket":"value"}}},
+        {"declaration":0,"flows":{"out":{"node":3}}},
+        {"declaration":1,"configuration":{"message":{"value":["x={x}"]}},"values":{"x":{"node":1,"socket":"0"}}}])"), 1);
+    CHECK(log == std::vector<std::string>({"x=1"}));
+}
+
 int main() {
     test_templates();
     test_operations();
@@ -183,6 +294,9 @@ int main() {
     test_nodes();
     test_extension_operations();
     test_container();
+    test_math();
+    test_scene();
+    test_runtime();
     if (failures == 0) { std::printf("all unit tests passed\n"); }
     return failures == 0 ? 0 : 1;
 }

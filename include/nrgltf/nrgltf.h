@@ -44,7 +44,11 @@ typedef enum nrgltf_result {
     NRGLTF_ERROR_IO = 2,
     /** The data is neither a .glb container nor glTF JSON. */
     NRGLTF_ERROR_NOT_GLTF = 3,
-    NRGLTF_ERROR_OUT_OF_MEMORY = 4
+    NRGLTF_ERROR_OUT_OF_MEMORY = 4,
+    /** The asset has no valid interactivity graph to run. */
+    NRGLTF_ERROR_NO_GRAPH = 5,
+    /** The library failed in a way it should not; the object it was called on must not be used further. */
+    NRGLTF_ERROR_INTERNAL = 6
 } nrgltf_result;
 
 /** A short English description of a result code. Never NULL. */
@@ -105,6 +109,94 @@ NRGLTF_API const char* nrgltf_graph_declaration_extension(const nrgltf_asset* as
 
 /** The index of the declaration a node instantiates. */
 NRGLTF_API size_t nrgltf_graph_node_declaration(const nrgltf_asset* asset, size_t node);
+
+/** The name of a variable of the default graph, or NULL when it has none or is out of range. */
+NRGLTF_API const char* nrgltf_graph_variable_name(const nrgltf_asset* asset, size_t variable);
+
+/** The id of a custom event of the default graph, or NULL when it has none or is out of range. */
+NRGLTF_API const char* nrgltf_graph_event_id(const nrgltf_asset* asset, size_t event);
+
+/*
+ * Running the default graph.
+ *
+ * A runtime holds the state of one running graph: its variables, pending delays and
+ * interpolations, and the node transforms the graph changes. It keeps no clock of its own. The
+ * host calls nrgltf_runtime_tick once per frame with the time that has passed, which also lets a
+ * test run a minute of graph time in an instant. A runtime must be used from one thread at a time.
+ */
+
+typedef enum nrgltf_type {
+    NRGLTF_TYPE_BOOL = 0,
+    NRGLTF_TYPE_INT = 1,
+    NRGLTF_TYPE_FLOAT = 2,
+    NRGLTF_TYPE_FLOAT2 = 3,
+    NRGLTF_TYPE_FLOAT3 = 4,
+    NRGLTF_TYPE_FLOAT4 = 5,
+    NRGLTF_TYPE_FLOAT2X2 = 6,
+    NRGLTF_TYPE_FLOAT3X3 = 7,
+    NRGLTF_TYPE_FLOAT4X4 = 8,
+    NRGLTF_TYPE_REF = 9,
+    NRGLTF_TYPE_CUSTOM = 10
+} nrgltf_type;
+
+/**
+ * A value of a variable or an event. `numbers` holds one entry per component: a bool is 0 or 1,
+ * an int is a whole number, matrices are column-major. `pointer` is the JSON pointer of a ref, or
+ * NULL for a null ref and for every other type; it is only valid until the function that
+ * returned it is called again on the same runtime, or until the callback that received it returns.
+ */
+typedef struct nrgltf_value {
+    nrgltf_type type;
+    double numbers[16];
+    const char* pointer;
+} nrgltf_value;
+
+typedef struct nrgltf_runtime nrgltf_runtime;
+
+/**
+ * Creates a runtime for the asset's default graph. Fails with NRGLTF_ERROR_NO_GRAPH unless the
+ * interactivity status is NRGLTF_INTERACTIVITY_VALID. The asset must outlive the runtime.
+ */
+NRGLTF_API nrgltf_result nrgltf_runtime_create(const nrgltf_asset* asset, nrgltf_runtime** runtime);
+
+/** Releases a runtime. NULL is accepted. */
+NRGLTF_API void nrgltf_runtime_destroy(nrgltf_runtime* runtime);
+
+/**
+ * Called when the graph sends a custom event that has an id. `value_ids[i]` names `values[i]`.
+ * The arguments are only valid during the call, and the runtime must not be ticked or destroyed
+ * from inside it.
+ */
+typedef void (*nrgltf_event_callback)(void* user, const char* event_id, const char* const* value_ids,
+                                      const nrgltf_value* values, size_t value_count);
+
+/** Called by debug/log. Severity 0 is the least severe. The same limits as for events apply. */
+typedef void (*nrgltf_log_callback)(void* user, int severity, const char* message);
+
+NRGLTF_API void nrgltf_runtime_set_event_callback(nrgltf_runtime* runtime, nrgltf_event_callback callback, void* user);
+NRGLTF_API void nrgltf_runtime_set_log_callback(nrgltf_runtime* runtime, nrgltf_log_callback callback, void* user);
+
+/**
+ * Advances graph time by `delta_seconds` and runs one tick. The first tick runs event/onStart and
+ * does not advance time. A negative or NaN delta is an invalid argument.
+ */
+NRGLTF_API nrgltf_result nrgltf_runtime_tick(nrgltf_runtime* runtime, double delta_seconds);
+
+/** The graph time in seconds: the sum of the deltas of every tick but the first. */
+NRGLTF_API double nrgltf_runtime_time(const nrgltf_runtime* runtime);
+
+/** Reads the current value of a variable of the graph. */
+NRGLTF_API nrgltf_result nrgltf_runtime_get_variable(nrgltf_runtime* runtime, size_t variable, nrgltf_value* value);
+
+/** The number of nodes of the glTF scene (not of the graph). */
+NRGLTF_API size_t nrgltf_runtime_scene_node_count(const nrgltf_runtime* runtime);
+
+/**
+ * Reads a scene node's current local transform, as the graph has left it. Any of the three
+ * outputs may be NULL. The rotation is a quaternion (x, y, z, w).
+ */
+NRGLTF_API nrgltf_result nrgltf_runtime_get_scene_node_transform(const nrgltf_runtime* runtime, size_t node,
+                                                                double translation[3], double rotation[4], double scale[3]);
 
 /*
  * The operations this version of the library knows the sockets of.
