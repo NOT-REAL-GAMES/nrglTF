@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # KhronosGroup/glTF-Test-Assets-Interactivity; bump deliberately
+  CONFORMANCE_ASSETS_REF: 2df474fc6754b4882d4bea99ca305a2d6ff50b81
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: KhronosGroup/glTF-Test-Assets-Interactivity
+          ref: ${{ env.CONFORMANCE_ASSETS_REF }}
+          path: conformance-assets
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNRGLTF_CONFORMANCE_ASSETS_DIR=${{ github.workspace }}/conformance-assets
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
