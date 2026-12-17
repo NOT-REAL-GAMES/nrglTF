@@ -24,12 +24,12 @@ struct nrgltf_asset {
     nrgltf_interactivity_status status = NRGLTF_INTERACTIVITY_NONE;
     std::string error;
     nrgltf::Graph graph;
-    std::vector<nrgltf::SceneNode> nodes;
+    nrgltf::SceneData scene;
     std::vector<nrgltf::Animation> animations;
 };
 
 struct nrgltf_runtime {
-    explicit nrgltf_runtime(const nrgltf_asset& asset) : objects(asset.nodes), runtime(asset.graph, &objects, asset.animations) {}
+    explicit nrgltf_runtime(const nrgltf_asset& asset) : objects(asset.scene), runtime(asset.graph, &objects, asset.animations) {}
     nrgltf::Scene objects;
     nrgltf::Runtime runtime;
     nrgltf_event_callback event_callback = nullptr;
@@ -82,7 +82,7 @@ nrgltf_result load_asset(const void* data, size_t size, nrgltf_asset** asset, co
             const std::string_view bytes(static_cast<const char*>(data), size);
             const std::string_view json = nrgltf::gltf_json_of(bytes);
             extension = nrgltf::find_interactivity_extension(json);
-            loaded->nodes = nrgltf::read_scene_nodes(json);
+            loaded->scene = nrgltf::read_scene(json);
             loaded->animations = nrgltf::read_animations(json, nrgltf::glb_binary_of(bytes), load_buffer);
         } catch (const std::invalid_argument&) {
             return NRGLTF_ERROR_NOT_GLTF;
@@ -280,6 +280,51 @@ nrgltf_result nrgltf_runtime_get_scene_node_transform(const nrgltf_runtime* runt
     }
     for (int i = 0; rotation != nullptr && i < 4; ++i) { rotation[i] = transform.rotation[i]; }
     return NRGLTF_SUCCESS;
+}
+
+bool nrgltf_runtime_get_property(nrgltf_runtime* runtime, const char* pointer, nrgltf_value* value) {
+    if (runtime == nullptr || pointer == nullptr || value == nullptr) { return false; }
+    try {
+        const auto found = runtime->objects.get(pointer);
+        if (!found) { return false; }
+        *value = to_c(*found);
+        if (found->pointer) {
+            runtime->returned_pointer = *found->pointer;
+            value->pointer = runtime->returned_pointer.c_str();
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void nrgltf_runtime_set_active_camera(nrgltf_runtime* runtime, const nrgltf_camera* camera) {
+    if (runtime == nullptr) { return; }
+    if (camera == nullptr) { runtime->objects.set_active_camera(std::nullopt); return; }
+    nrgltf::ActiveCamera active;
+    for (int i = 0; i < 3; ++i) { active.position[i] = camera->position[i]; }
+    for (int i = 0; i < 4; ++i) { active.rotation[i] = camera->rotation[i]; }
+    active.orthographic = camera->orthographic;
+    active.first = camera->orthographic ? camera->xmag : camera->aspect_ratio;
+    active.second = camera->orthographic ? camera->ymag : camera->yfov;
+    active.znear = camera->znear;
+    active.zfar = camera->zfar;
+    runtime->objects.set_active_camera(active);
+}
+
+bool nrgltf_runtime_get_scene_camera(const nrgltf_runtime* runtime, double aspect_ratio, nrgltf_camera* camera) {
+    if (runtime == nullptr || camera == nullptr || !runtime->objects.data().camera_node) { return false; }
+    const auto found = runtime->objects.camera_of_node(*runtime->objects.data().camera_node, aspect_ratio);
+    if (!found) { return false; }
+    *camera = nrgltf_camera{};
+    for (int i = 0; i < 3; ++i) { camera->position[i] = found->position[i]; }
+    for (int i = 0; i < 4; ++i) { camera->rotation[i] = found->rotation[i]; }
+    camera->orthographic = found->orthographic;
+    (found->orthographic ? camera->xmag : camera->aspect_ratio) = found->first;
+    (found->orthographic ? camera->ymag : camera->yfov) = found->second;
+    camera->znear = found->znear;
+    camera->zfar = found->zfar;
+    return true;
 }
 
 size_t nrgltf_operation_count(void) { return nrgltf::operations().size(); }

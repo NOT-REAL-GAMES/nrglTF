@@ -198,6 +198,43 @@ NRGLTF_API size_t nrgltf_runtime_scene_node_count(const nrgltf_runtime* runtime)
 NRGLTF_API nrgltf_result nrgltf_runtime_get_scene_node_transform(const nrgltf_runtime* runtime, size_t node,
                                                                 double translation[3], double rotation[4], double scale[3]);
 
+/**
+ * Reads any property of the glTF Object Model by its JSON pointer, as the graph has left it: for
+ * example "/materials/0/pbrMetallicRoughness/baseColorFactor",
+ * "/extensions/KHR_lights_punctual/lights/1/intensity" or "/nodes/4/weights/0". Returns false
+ * when the pointer does not resolve. A host calls this after a tick for what it draws.
+ */
+NRGLTF_API bool nrgltf_runtime_get_property(nrgltf_runtime* runtime, const char* pointer, nrgltf_value* value);
+
+/**
+ * The camera the host renders with. A graph can read it but never change it. For a perspective
+ * camera `aspect_ratio` and `yfov` count, for an orthographic one `xmag` and `ymag`.
+ */
+typedef struct nrgltf_camera {
+    double position[3];
+    /** A quaternion (x, y, z, w). */
+    double rotation[4];
+    bool orthographic;
+    double aspect_ratio, yfov;
+    double xmag, ymag;
+    double znear, zfar;
+} nrgltf_camera;
+
+/**
+ * Tells the runtime which camera is in use; call it again whenever the camera moves. NULL means
+ * there is none, in which case a graph reads NaN for every camera property, as it does until the
+ * first call.
+ */
+NRGLTF_API void nrgltf_runtime_set_active_camera(nrgltf_runtime* runtime, const nrgltf_camera* camera);
+
+/**
+ * The view of the first camera node in the asset's default scene, at its current place, for a
+ * viewport of the given aspect ratio (used when the camera does not fix its own). Returns false
+ * when the scene has no camera. A host that follows the asset's camera passes the result to
+ * nrgltf_runtime_set_active_camera each frame.
+ */
+NRGLTF_API bool nrgltf_runtime_get_scene_camera(const nrgltf_runtime* runtime, double aspect_ratio, nrgltf_camera* camera);
+
 /*
  * The operations this version of the library knows the sockets of.
  */

@@ -211,7 +211,7 @@ void test_math() {
 }
 
 void test_scene() {
-    nrgltf::Scene scene(nrgltf::read_scene_nodes(
+    nrgltf::Scene scene(nrgltf::read_scene(
         R"({"nodes":[{"children":[1],"translation":[1,0,0],"scale":[2,2,2]},{"mesh":3,"translation":[0,1,0]},)"
         R"({"matrix":[1,0,0,0, 0,1,0,0, 0,0,1,0, 4,5,6,1]}]})"));
     CHECK(scene.nodes().size() == 3);
@@ -275,7 +275,7 @@ void test_runtime() {
         {"declaration":1,"configuration":{"message":{"value":["set {v} {ok}"]}},"values":{"v":{"node":2,"socket":"value"},"ok":{"node":2,"socket":"isValid"}}},
         {"declaration":1,"configuration":{"message":{"value":["err"]}}}])");
     CHECK(run(pointers, 1) == std::vector<std::string>({"err"}));
-    nrgltf::Scene scene(nrgltf::read_scene_nodes(R"({"nodes":[{}]})"));
+    nrgltf::Scene scene(nrgltf::read_scene(R"({"nodes":[{}]})"));
     CHECK(run(pointers, 1, &scene) == std::vector<std::string>({"set [1, 2, 3] true"}));
 
     // an unknown rotation order falls back to yxz; a quarter turn about x alone is the same in any order
@@ -322,7 +322,7 @@ void test_animation_data() {
 
 void test_animation_playback() {
     const auto animations = nrgltf::read_animations(kAnimated, {});
-    nrgltf::Scene scene(nrgltf::read_scene_nodes(kAnimated));
+    nrgltf::Scene scene(nrgltf::read_scene(kAnimated));
     // on start: play animation 0 from 0 to 1 at double speed; log when it is done
     const nrgltf::Graph graph_model = nrgltf::read_interactivity(graph(kTypes + R"(,"declarations":[{"op":"event/onStart"},{"op":"animation/start"},{"op":"debug/log"},{"op":"pointer/get"}],"nodes":[
         {"declaration":0,"flows":{"out":{"node":2}}},
@@ -343,6 +343,67 @@ void test_animation_playback() {
     CHECK(log == std::vector<std::string>({"done false"}));
 }
 
+void test_scene_properties() {
+    nrgltf::Scene scene(nrgltf::read_scene(R"({"asset":{"version":"2.1"},"extensionsUsed":["KHR_lights_punctual","EXT_unknown"],"scene":0,
+        "scenes":[{"nodes":[0]}],
+        "nodes":[{"children":[1]},{"camera":0,"mesh":0,"translation":[0,0,3],"extensions":{"KHR_lights_punctual":{"light":0},"KHR_node_visibility":{}}}],
+        "meshes":[{"primitives":[{"material":0,"targets":[{},{}]}],"weights":[0.25,0.5]}],
+        "materials":[{"pbrMetallicRoughness":{"metallicFactor":0.5,"baseColorTexture":{"index":0,"extensions":{"KHR_texture_transform":{"scale":[2,2]}}}},
+                      "doubleSided":true,"extensions":{"KHR_materials_ior":{}}}],
+        "cameras":[{"type":"perspective","perspective":{"yfov":1,"znear":0.5}}],
+        "extensions":{"KHR_lights_punctual":{"lights":[{"type":"spot","intensity":4}]}}})"));
+    using nrgltf::Value;
+    const std::string material = "/materials/0/";
+    // given values, schema defaults, and properties that only exist with their extension or parent
+    CHECK(scene.get(material + "pbrMetallicRoughness/metallicFactor")->as_float() == 0.5);
+    CHECK(scene.get(material + "pbrMetallicRoughness/roughnessFactor")->as_float() == 1);
+    CHECK(scene.get(material + "pbrMetallicRoughness/baseColorFactor")->n[3] == 1);
+    CHECK(scene.get(material + "extensions/KHR_materials_ior/ior")->as_float() == 1.5);
+    CHECK(!scene.get(material + "extensions/KHR_materials_sheen/sheenRoughnessFactor") && !scene.get(material + "normalTexture/scale"));
+    CHECK(scene.get(material + "pbrMetallicRoughness/baseColorTexture/extensions/KHR_texture_transform/scale")->n[0] == 2);
+    CHECK(scene.get(material + "pbrMetallicRoughness/baseColorTexture/extensions/KHR_texture_transform/rotation")->as_float() == 0);
+    CHECK(scene.set(material + "pbrMetallicRoughness/metallicFactor", Value::of_float(2)));
+    CHECK(scene.get(material + "pbrMetallicRoughness/metallicFactor")->as_float() == 2);
+    // read-only, wrong type and unknown properties are refused
+    CHECK(scene.get(material + "doubleSided")->as_bool() && !scene.set(material + "doubleSided", Value::of_bool(false)));
+    CHECK(!scene.set(material + "pbrMetallicRoughness/metallicFactor", Value::of_int(1)) && !scene.set("/materials/1/alphaCutoff", Value::of_float(1)));
+
+    const std::string light = "/extensions/KHR_lights_punctual/lights/0/";
+    CHECK(scene.get(light + "intensity")->as_float() == 4 && scene.get(light + "color")->n[1] == 1);
+    CHECK(std::isinf(scene.get(light + "range")->as_float()) && scene.get(light + "spot/innerConeAngle")->as_float() == 0);
+    CHECK(*scene.get("/nodes/1/extensions/KHR_lights_punctual/light")->pointer == "/extensions/KHR_lights_punctual/lights/0");
+    CHECK(scene.get("/nodes/1/extensions/KHR_node_visibility/visible")->as_bool() && !scene.get("/nodes/0/extensions/KHR_node_visibility/visible"));
+    CHECK(scene.set("/nodes/1/extensions/KHR_node_visibility/visible", Value::of_bool(false)));
+
+    CHECK(scene.get("/nodes/1/weights.length")->as_int() == 2 && scene.get("/nodes/1/weights/1")->as_float() == 0.5);
+    CHECK(!scene.get("/nodes/0/weights.length") && !scene.get("/nodes/1/weights/2"));
+    CHECK(scene.set("/nodes/1/weights/0", Value::of_float(1)) && scene.get("/nodes/1/weights/0")->as_float() == 1);
+    CHECK(*scene.get("/nodes/1/parent")->pointer == "/nodes/0" && !scene.get("/nodes/0/parent"));
+    CHECK(*scene.get("/scene")->pointer == "/scenes/0" && *scene.get("/scenes/0/nodes/0")->pointer == "/nodes/0");
+    CHECK(*scene.get("/meshes/0/primitives/0/material")->pointer == "/materials/0" && scene.get("/meshes.length")->as_int() == 1);
+    CHECK(scene.get("/cameras/0/perspective/yfov")->as_float() == 1 && !scene.get("/cameras/0/perspective/zfar"));
+
+    const std::string capabilities = "/extensions/KHR_interactivity/";
+    CHECK(scene.get(capabilities + "asset/majorVersion")->as_int() == 2 && scene.get(capabilities + "asset/minorVersion")->as_int() == 1);
+    CHECK(scene.get(capabilities + "asset/extensions/KHR_lights_punctual/enabled")->as_bool());
+    CHECK(!scene.get(capabilities + "asset/extensions/EXT_unknown/enabled") && !scene.get(capabilities + "asset/extensions/KHR_materials_ior/enabled"));
+    CHECK(scene.get(capabilities + "limits/maxActiveDelays")->as_int() == 2147483647);
+
+    // the active camera always resolves, reads NaN until the host names one, and cannot be written
+    CHECK(std::isnan(scene.get(capabilities + "activeCamera/position")->n[0]));
+    CHECK(scene.data().camera_node == 1u);
+    const auto camera = scene.camera_of_node(1, 2.0);
+    CHECK(camera && !camera->orthographic && camera->position[2] == 3 && camera->first == 2.0 && camera->second == 1 && std::isinf(camera->zfar));
+    scene.set_active_camera(camera);
+    CHECK(scene.get(capabilities + "activeCamera/position")->n[2] == 3 && scene.get(capabilities + "activeCamera/perspective/znear")->as_float() == 0.5);
+    CHECK(std::isnan(scene.get(capabilities + "activeCamera/orthographic/xmag")->as_float()));
+    CHECK(!scene.set(capabilities + "activeCamera/position", *scene.get("/nodes/1/translation")));
+
+    // a file with nothing in it still answers the lengths
+    nrgltf::Scene empty(nrgltf::read_scene("{}"));
+    CHECK(empty.get("/materials.length")->as_int() == 0 && !empty.get("/scene") && !empty.data().camera_node);
+}
+
 int main() {
     test_templates();
     test_operations();
@@ -353,6 +414,7 @@ int main() {
     test_container();
     test_math();
     test_scene();
+    test_scene_properties();
     test_runtime();
     test_animation_data();
     test_animation_playback();
