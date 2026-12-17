@@ -145,6 +145,10 @@ int main(int argc, char** argv) {
         } else {
             nrgltf_runtime_set_event_callback(runtime, on_event, &run);
             nrgltf_runtime_set_log_callback(runtime, on_log, &run);
+            // stand in for a viewer: the asset's own camera, else one on +Z looking at the origin
+            nrgltf_camera camera = {{0, 0, 5}, {0, 0, 0, 1}, false, 16.0 / 9.0, 0.7853981633974483, 0, 0, 0.1, 1000};
+            nrgltf_runtime_get_scene_camera(runtime, 16.0 / 9.0, &camera);
+            nrgltf_runtime_set_active_camera(runtime, &camera);
             nrgltf_result result = nrgltf_runtime_tick(runtime, 0);
             // run for as long as the graph asked for, plus a second, unless it reports earlier
             while (result == NRGLTF_SUCCESS && !run.succeeded && !run.failed

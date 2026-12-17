@@ -55,6 +55,7 @@ static void test_runtime(void) {
     nrgltf_runtime* runtime = NULL;
     nrgltf_value value;
     double translation[3] = {0, 0, 0}, rotation[4] = {0, 0, 0, 0};
+    nrgltf_camera camera = {{0, 0, 5}, {0, 0, 0, 1}, false, 1.5, 0.5, 0, 0, 0.1, 100};
 
     CHECK(nrgltf_asset_load_memory(kRunnable, sizeof kRunnable - 1, &asset) == NRGLTF_SUCCESS);
     CHECK(nrgltf_asset_interactivity_status(asset) == NRGLTF_INTERACTIVITY_VALID);
@@ -74,6 +75,15 @@ static void test_runtime(void) {
     CHECK(nrgltf_runtime_get_variable(runtime, 0, &value) == NRGLTF_SUCCESS && value.numbers[0] == 5 && value.pointer == NULL);
     CHECK(nrgltf_runtime_get_scene_node_transform(runtime, 1, translation, rotation, NULL) == NRGLTF_SUCCESS);
     CHECK(translation[0] == 1 && translation[1] == 2 && translation[2] == 3 && rotation[3] == 1);
+
+    /* any property can be read by its pointer; the asset has no camera of its own */
+    CHECK(nrgltf_runtime_get_property(runtime, "/nodes/1/translation", &value) && value.type == NRGLTF_TYPE_FLOAT3 && value.numbers[2] == 3);
+    CHECK(nrgltf_runtime_get_property(runtime, "/nodes.length", &value) && value.type == NRGLTF_TYPE_INT && value.numbers[0] == 2);
+    CHECK(!nrgltf_runtime_get_property(runtime, "/materials/0/alphaCutoff", &value));
+    CHECK(!nrgltf_runtime_get_scene_camera(runtime, 1.0, &camera));
+    nrgltf_runtime_set_active_camera(runtime, &camera);
+    CHECK(nrgltf_runtime_get_property(runtime, "/extensions/KHR_interactivity/activeCamera/perspective/yfov", &value) && value.numbers[0] == 0.5);
+    nrgltf_runtime_set_active_camera(runtime, NULL);
 
     /* onStart runs once */
     CHECK(nrgltf_runtime_tick(runtime, 0.5) == NRGLTF_SUCCESS);

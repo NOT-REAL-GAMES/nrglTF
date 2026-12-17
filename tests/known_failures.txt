@@ -1,10 +1,6 @@
-# Test assets that nrglTF does not pass yet, one name per line as in the assets' index files.
-# Each needs a part of the glTF Object Model that is not built yet: cameras, lights,
-# materials, morph target weights or the asset's capabilities.
-pointer/AssetCapabilities_GetTests
+# Test assets that nrglTF does not pass, one name per line as in the assets' index files.
+#
+# pointer/CoreReadOnlyPointers_GetTests: 45 of its 46 sub-tests pass. The one that fails reads
+# "/scene" as an int, while the glTF Object Model defines it as a ref, so the type mismatch makes
+# the pointer invalid. The Khronos reference engine fails the same sub-test.
 pointer/CoreReadOnlyPointers_GetTests
-pointer/activeCamera
-pointer/get_light_type_pointers
-pointer/get_set_morphtargets
-pointer/set_and_get
-pointer/set_edge_cases
