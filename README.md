@@ -19,8 +19,9 @@ the scene through the glTF Object Model (nodes, materials, lights, cameras, morp
 | Reading and validating graphs | Done. Checked against every asset of [glTF-Test-Assets-Interactivity](https://github.com/KhronosGroup/glTF-Test-Assets-Interactivity): all valid graphs are accepted and all invalid ones are rejected. |
 | Running graphs | Every core operation runs. 157 of the 158 indexed test assets pass by their own pass and fail events (1134 of 1135 sub-tests). The one exception is explained in [`tests/known_failures.txt`](tests/known_failures.txt): the asset reads `/scene` with a type the Object Model does not give it. The assets that need simulated hover and select, or two files at once, are not run yet. |
 | Scene data (object model pointers, animation) | Nodes (transforms, matrices, hierarchy, morph target weights, visibility, selectability and hoverability flags), scenes, meshes, skins, materials with the ratified material extensions and texture transforms, cameras, punctual lights, the active camera, and the asset capability and limit properties. Animations of node translation, rotation and scale play; their data is read from the `.glb`, from `data:` URIs and from files beside the asset. Animated morph target weights, sparse accessors and `KHR_animation_pointer` are not started. |
-| Sending events into a graph from the host | Not started |
-| `NRG_interactivity_*` extensions (input, UI, scene) | Read as declared operations; not run |
+| Sending events into a graph from the host | Done: `nrgltf_runtime_send_event`. |
+| `NRG_interactivity_input` | Runs. The host lists the asset's input actions, binds them, and reports their state with `nrgltf_runtime_set_input`; pressed and released events and `input/get` work. |
+| `NRG_interactivity_ui`, `NRG_interactivity_scene` | Read as declared operations; not run |
 | WebAssembly build | Not started |
 
 ## Building

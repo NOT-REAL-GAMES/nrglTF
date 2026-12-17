@@ -2,6 +2,7 @@
 #include "nrgltf/nrgltf.h"
 
 #include "animation.hpp"
+#include "extensions.hpp"
 #include "graph.hpp"
 #include "runtime.hpp"
 #include "scene.hpp"
@@ -26,6 +27,7 @@ struct nrgltf_asset {
     nrgltf::Graph graph;
     nrgltf::SceneData scene;
     std::vector<nrgltf::Animation> animations;
+    std::vector<nrgltf::InputAction> input_actions;
 };
 
 struct nrgltf_runtime {
@@ -49,6 +51,11 @@ nrgltf_value to_c(const nrgltf::Value& value) {
     for (std::size_t i = 0; i < count; ++i) { result.numbers[i] = value.n[i]; }
     result.pointer = value.pointer ? value.pointer->c_str() : nullptr;
     return result;
+}
+
+size_t nrgltf_runtime_input_action_count(const nrgltf_runtime& runtime) {
+    const auto count = runtime.objects.get("/extensions/NRG_interactivity_input/actions.length");
+    return count && count->as_int() > 0 ? static_cast<size_t>(count->as_int()) : 0;
 }
 
 const nrgltf::Graph* valid_graph(const nrgltf_asset* asset) {
@@ -83,6 +90,7 @@ nrgltf_result load_asset(const void* data, size_t size, nrgltf_asset** asset, co
             const std::string_view json = nrgltf::gltf_json_of(bytes);
             extension = nrgltf::find_interactivity_extension(json);
             loaded->scene = nrgltf::read_scene(json);
+            loaded->input_actions = nrgltf::read_input_actions(json);
             loaded->animations = nrgltf::read_animations(json, nrgltf::glb_binary_of(bytes), load_buffer);
         } catch (const std::invalid_argument&) {
             return NRGLTF_ERROR_NOT_GLTF;
@@ -325,6 +333,58 @@ bool nrgltf_runtime_get_scene_camera(const nrgltf_runtime* runtime, double aspec
     camera->znear = found->znear;
     camera->zfar = found->zfar;
     return true;
+}
+
+nrgltf_result nrgltf_runtime_send_event(nrgltf_runtime* runtime, const char* event_id, const char* const* value_ids, const nrgltf_value* values,
+                                       size_t value_count) {
+    if (runtime == nullptr || event_id == nullptr || (value_count != 0 && (value_ids == nullptr || values == nullptr))) {
+        return NRGLTF_ERROR_INVALID_ARGUMENT;
+    }
+    try {
+        std::vector<nrgltf::EventArgument> arguments;
+        for (size_t i = 0; i < value_count; ++i) {
+            if (value_ids[i] == nullptr || values[i].type < NRGLTF_TYPE_BOOL || values[i].type > NRGLTF_TYPE_REF) { return NRGLTF_ERROR_INVALID_ARGUMENT; }
+            nrgltf::Value value;
+            value.kind = static_cast<nrgltf::TypeKind>(values[i].type);
+            const std::size_t count = nrgltf::component_count(value.kind);
+            for (std::size_t c = 0; c < count; ++c) { value.n[c] = values[i].numbers[c]; }
+            if (value.kind == nrgltf::TypeKind::Ref && values[i].pointer != nullptr) { value.pointer = values[i].pointer; }
+            arguments.push_back({value_ids[i], std::move(value)});
+        }
+        return runtime->runtime.send_event(event_id, arguments) ? NRGLTF_SUCCESS : NRGLTF_ERROR_INVALID_ARGUMENT;
+    } catch (const std::bad_alloc&) {
+        return NRGLTF_ERROR_OUT_OF_MEMORY;
+    } catch (...) {
+        return NRGLTF_ERROR_INTERNAL;
+    }
+}
+
+size_t nrgltf_asset_input_action_count(const nrgltf_asset* asset) { return asset != nullptr ? asset->input_actions.size() : 0; }
+
+const char* nrgltf_asset_input_action_name(const nrgltf_asset* asset, size_t action) {
+    return asset != nullptr && action < asset->input_actions.size() ? asset->input_actions[action].name.c_str() : nullptr;
+}
+
+nrgltf_input_kind nrgltf_asset_input_action_kind(const nrgltf_asset* asset, size_t action) {
+    if (asset == nullptr || action >= asset->input_actions.size()) { return NRGLTF_INPUT_BUTTON; }
+    return static_cast<nrgltf_input_kind>(asset->input_actions[action].kind);
+}
+
+const char* nrgltf_asset_input_action_hint(const nrgltf_asset* asset, size_t action) {
+    if (asset == nullptr || action >= asset->input_actions.size() || asset->input_actions[action].hint.empty()) { return nullptr; }
+    return asset->input_actions[action].hint.c_str();
+}
+
+nrgltf_result nrgltf_runtime_set_input(nrgltf_runtime* runtime, size_t action, int controller, bool pressed, double x, double y) {
+    if (runtime == nullptr || action >= nrgltf_runtime_input_action_count(*runtime)) { return NRGLTF_ERROR_INVALID_ARGUMENT; }
+    try {
+        runtime->runtime.set_input(action, controller, pressed, x, y);
+        return NRGLTF_SUCCESS;
+    } catch (const std::bad_alloc&) {
+        return NRGLTF_ERROR_OUT_OF_MEMORY;
+    } catch (...) {
+        return NRGLTF_ERROR_INTERNAL;
+    }
 }
 
 size_t nrgltf_operation_count(void) { return nrgltf::operations().size(); }

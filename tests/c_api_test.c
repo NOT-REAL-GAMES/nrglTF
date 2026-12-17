@@ -103,6 +103,80 @@ static void test_runtime(void) {
     nrgltf_runtime_destroy(NULL);
 }
 
+/*
+ * Pressing action 1 ("Interact") sends "pressed" with the controller; the host's "poke" event
+ * comes back as "poked" with its number doubled.
+ */
+static const char kInteractive[] =
+    "{\"extensions\":{\"NRG_interactivity_input\":{\"actions\":[{\"name\":\"Walk\",\"kind\":\"axis2d\",\"hint\":\"move\"},"
+    "{\"name\":\"Interact\",\"kind\":\"button\"}]},"
+    "\"KHR_interactivity\":{\"graphs\":[{\"types\":[{\"signature\":\"int\"},{\"signature\":\"ref\"}],"
+    "\"events\":[{\"id\":\"pressed\",\"values\":{\"who\":{\"type\":0}}},{\"id\":\"poke\",\"values\":{\"n\":{\"type\":0,\"value\":[7]}}},"
+    "{\"id\":\"poked\",\"values\":{\"n\":{\"type\":0}}}],"
+    "\"declarations\":[{\"op\":\"event/onInputPressed\",\"extension\":\"NRG_interactivity_input\","
+    "\"outputValueSockets\":{\"controllerIndex\":{\"type\":0},\"event\":{\"type\":1}}},"
+    "{\"op\":\"event/send\"},{\"op\":\"event/receive\"},{\"op\":\"math/add\"}],"
+    "\"nodes\":["
+    "{\"declaration\":0,\"configuration\":{\"action\":{\"value\":[1]}},\"flows\":{\"out\":{\"node\":1}}},"
+    "{\"declaration\":1,\"configuration\":{\"event\":{\"value\":[0]}},\"values\":{\"who\":{\"node\":0,\"socket\":\"controllerIndex\"}}},"
+    "{\"declaration\":2,\"configuration\":{\"event\":{\"value\":[1]}},\"flows\":{\"out\":{\"node\":4}}},"
+    "{\"declaration\":3,\"values\":{\"a\":{\"node\":2,\"socket\":\"n\"},\"b\":{\"node\":2,\"socket\":\"n\"}}},"
+    "{\"declaration\":1,\"configuration\":{\"event\":{\"value\":[2]}},\"values\":{\"n\":{\"node\":3,\"socket\":\"value\"}}}"
+    "]}]}}}";
+
+static char last_event[16];
+static double last_number;
+
+static void on_any_event(void* user, const char* event_id, const char* const* value_ids, const nrgltf_value* values, size_t value_count) {
+    (void)user;
+    (void)value_ids;
+    strncpy(last_event, event_id, sizeof last_event - 1);
+    last_number = value_count > 0 ? values[0].numbers[0] : -1;
+}
+
+static void test_host_input(void) {
+    nrgltf_asset* asset = NULL;
+    nrgltf_runtime* runtime = NULL;
+    const char* ids[1] = {"n"};
+    nrgltf_value number;
+
+    CHECK(nrgltf_asset_load_memory(kInteractive, sizeof kInteractive - 1, &asset) == NRGLTF_SUCCESS);
+    if (nrgltf_asset_interactivity_status(asset) != NRGLTF_INTERACTIVITY_VALID) { printf("%s\n", nrgltf_asset_interactivity_error(asset)); }
+    CHECK(nrgltf_asset_input_action_count(asset) == 2);
+    CHECK(strcmp(nrgltf_asset_input_action_name(asset, 0), "Walk") == 0 && nrgltf_asset_input_action_kind(asset, 0) == NRGLTF_INPUT_AXIS2D);
+    CHECK(strcmp(nrgltf_asset_input_action_hint(asset, 0), "move") == 0 && nrgltf_asset_input_action_hint(asset, 1) == NULL);
+    CHECK(nrgltf_asset_input_action_name(asset, 2) == NULL);
+
+    CHECK(nrgltf_runtime_create(asset, &runtime) == NRGLTF_SUCCESS);
+    nrgltf_runtime_set_event_callback(runtime, on_any_event, NULL);
+    CHECK(nrgltf_runtime_tick(runtime, 0) == NRGLTF_SUCCESS && last_event[0] == 0);
+
+    /* a press reaches the graph on the next tick, once; holding and the other action say nothing */
+    CHECK(nrgltf_runtime_set_input(runtime, 1, 3, true, 1, 0) == NRGLTF_SUCCESS);
+    CHECK(nrgltf_runtime_set_input(runtime, 0, 0, true, 0.5, 0.5) == NRGLTF_SUCCESS);
+    CHECK(last_event[0] == 0);
+    CHECK(nrgltf_runtime_tick(runtime, 0.1) == NRGLTF_SUCCESS);
+    CHECK(strcmp(last_event, "pressed") == 0 && last_number == 3);
+    last_event[0] = 0;
+    CHECK(nrgltf_runtime_set_input(runtime, 1, 3, true, 1, 0) == NRGLTF_SUCCESS);
+    CHECK(nrgltf_runtime_tick(runtime, 0.1) == NRGLTF_SUCCESS && last_event[0] == 0);
+    CHECK(nrgltf_runtime_set_input(runtime, 2, 0, true, 1, 0) == NRGLTF_ERROR_INVALID_ARGUMENT);
+
+    /* an event from the host, with a value and then with the event's default */
+    memset(&number, 0, sizeof number);
+    number.type = NRGLTF_TYPE_INT;
+    number.numbers[0] = 21;
+    CHECK(nrgltf_runtime_send_event(runtime, "poke", ids, &number, 1) == NRGLTF_SUCCESS);
+    CHECK(nrgltf_runtime_tick(runtime, 0.1) == NRGLTF_SUCCESS);
+    CHECK(strcmp(last_event, "poked") == 0 && last_number == 42);
+    CHECK(nrgltf_runtime_send_event(runtime, "poke", NULL, NULL, 0) == NRGLTF_SUCCESS);
+    CHECK(nrgltf_runtime_tick(runtime, 0.1) == NRGLTF_SUCCESS && last_number == 14);
+    CHECK(nrgltf_runtime_send_event(runtime, "nope", NULL, NULL, 0) == NRGLTF_ERROR_INVALID_ARGUMENT);
+
+    nrgltf_runtime_destroy(runtime);
+    nrgltf_asset_destroy(asset);
+}
+
 int main(void) {
     nrgltf_asset* asset = NULL;
 
@@ -140,6 +214,7 @@ int main(void) {
     nrgltf_asset_destroy(NULL);
 
     test_runtime();
+    test_host_input();
 
     if (failures == 0) { printf("C API test passed\n"); }
     return failures == 0 ? 0 : 1;

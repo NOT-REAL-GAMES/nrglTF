@@ -404,6 +404,43 @@ void test_scene_properties() {
     CHECK(empty.get("/materials.length")->as_int() == 0 && !empty.get("/scene") && !empty.data().camera_node);
 }
 
+void test_input() {
+    nrgltf::Scene scene(nrgltf::read_scene(R"({"extensions":{"NRG_interactivity_input":{"actions":[{"name":"Go","kind":"button"},{"name":"Off","kind":"button","enabled":false}]}}})"));
+    CHECK(scene.get("/extensions/NRG_interactivity_input/actions.length")->as_int() == 2);
+    const std::string sockets = R"("extension":"NRG_interactivity_input","outputValueSockets":)";
+    // releasing action 0 logs how long it was held and what input/get reads; action 1 is disabled; action 9 does not exist
+    const nrgltf::Graph model = nrgltf::read_interactivity(graph(R"("types":[{"signature":"bool"},{"signature":"int"},{"signature":"float"},{"signature":"float2"},{"signature":"ref"}],
+        "declarations":[{"op":"event/onInputReleased",)" + sockets + R"({"controllerIndex":{"type":1},"duration":{"type":2},"event":{"type":4}}},
+                        {"op":"input/get",)" + sockets + R"({"pressed":{"type":0},"value":{"type":3}}},{"op":"debug/log"},
+                        {"op":"event/onInputPressed",)" + sockets + R"({"controllerIndex":{"type":1},"event":{"type":4}}}],
+        "nodes":[{"declaration":1,"configuration":{"action":{"value":[0]}}},
+                 {"declaration":0,"configuration":{"action":{"value":[0]}},"flows":{"out":{"node":2}}},
+                 {"declaration":2,"configuration":{"message":{"value":["held {d} by {c}, now {p} {v}"]}},
+                  "values":{"d":{"node":1,"socket":"duration"},"c":{"node":1,"socket":"controllerIndex"},"p":{"node":0,"socket":"pressed"},"v":{"node":0,"socket":"value"}}},
+                 {"declaration":3,"configuration":{"action":{"value":[1]}},"flows":{"out":{"node":5}}},
+                 {"declaration":3,"configuration":{"action":{"value":[9]}},"flows":{"out":{"node":5}}},
+                 {"declaration":2,"configuration":{"message":{"value":["never"]}}}])"));
+    nrgltf::Runtime runtime(model, &scene);
+    std::vector<std::string> log;
+    runtime.on_log = [&](int, std::string_view message) { log.emplace_back(message); };
+    runtime.tick(0);
+    runtime.set_input(0, 2, true, 1, 0);
+    runtime.set_input(1, 0, true, 1, 0);
+    runtime.set_input(9, 0, true, 1, 0);
+    runtime.tick(0.5);
+    runtime.tick(0.25);
+    CHECK(log.empty());
+    runtime.set_input(0, 2, false, 0, 0);
+    runtime.tick(0.25);
+    CHECK(log == std::vector<std::string>({"held 0.75 by 2, now false [0, 0]"}));
+    // once the graph enables action 1, its next press is heard
+    CHECK(scene.set("/extensions/NRG_interactivity_input/actions/1/enabled", nrgltf::Value::of_bool(true)));
+    runtime.set_input(1, 0, false, 0, 0);
+    runtime.set_input(1, 0, true, 1, 0);
+    runtime.tick(0.1);
+    CHECK(log.size() == 2 && log.back() == "never");
+}
+
 int main() {
     test_templates();
     test_operations();
@@ -418,6 +455,7 @@ int main() {
     test_runtime();
     test_animation_data();
     test_animation_playback();
+    test_input();
     if (failures == 0) { std::printf("all unit tests passed\n"); }
     return failures == 0 ? 0 : 1;
 }

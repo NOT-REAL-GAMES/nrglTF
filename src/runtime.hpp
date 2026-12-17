@@ -45,6 +45,20 @@ public:
     /** Called by debug/log with the formatted message. */
     std::function<void(int severity, std::string_view message)> on_log;
 
+    /**
+     * Delivers a custom event from the host: every event/receive node of that event runs on the
+     * next tick. Values that are left out, or whose type differs, take the event's defaults.
+     * Returns false when the graph declares no event with this id.
+     */
+    bool send_event(std::string_view id, std::span<const EventArgument> arguments);
+
+    /**
+     * Reports the state of an input action of NRG_interactivity_input. A change of `pressed`
+     * runs the action's pressed or released event nodes on the next tick; input/get sees the new
+     * state from the next tick on. Out-of-range actions are ignored.
+     */
+    void set_input(std::size_t action, int controller, bool pressed, double x, double y);
+
     const std::vector<Value>& variables() const { return variables_; }
     double time() const { return time_; }
 
@@ -54,6 +68,7 @@ private:
         OnStart, OnTick, Receive, Send, StopPropagation,
         Branch, CancelDelay, DoN, For, MultiGate, Sequence, SetDelay, Switch, Throttle, WaitAll, While,
         Log, VariableSet, VariableInterpolate, PointerSet, PointerInterpolate, AnimationStart, AnimationStop, AnimationStopAt,
+        InputPressed, InputReleased, InputGet,
     };
 
     struct NodeState {
@@ -104,6 +119,15 @@ private:
         std::optional<std::uint32_t> end_node, stop_node;
     };
 
+    struct InputState {
+        bool pressed = false;
+        double x = 0, y = 0;
+        /** When the action was last pressed, in graph time. */
+        double since = 0;
+    };
+
+    bool input_enabled(std::size_t action) const;
+
     /** The index of the animation a ref names, or nullopt. */
     std::optional<std::size_t> animation_of(const Value& ref) const;
     double animation_time(const Playback& playback) const;
@@ -133,6 +157,8 @@ private:
     ObjectModel* objects_;
     std::span<const Animation> animations_;
     std::vector<Playback> playbacks_;
+    /** The state the host last reported, and the copy of it that this tick's input/get nodes read. */
+    std::vector<InputState> input_now_, input_frame_;
     std::map<std::string, Interpolation, std::less<>> pointer_interpolations_;
     std::vector<NodeState> states_;
     std::vector<Value> variables_;

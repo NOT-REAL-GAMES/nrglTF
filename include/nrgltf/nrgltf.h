@@ -235,6 +235,54 @@ NRGLTF_API void nrgltf_runtime_set_active_camera(nrgltf_runtime* runtime, const 
  */
 NRGLTF_API bool nrgltf_runtime_get_scene_camera(const nrgltf_runtime* runtime, double aspect_ratio, nrgltf_camera* camera);
 
+/**
+ * Sends a custom event into the graph, as event/send does from inside it: every event/receive
+ * node of that event runs on the next tick. `value_ids[i]` names `values[i]`; a value the event
+ * declares but that is left out, or given with another type, takes the event's default. Fails
+ * with NRGLTF_ERROR_INVALID_ARGUMENT when the graph declares no event with this id.
+ */
+NRGLTF_API nrgltf_result nrgltf_runtime_send_event(nrgltf_runtime* runtime, const char* event_id, const char* const* value_ids,
+                                                  const nrgltf_value* values, size_t value_count);
+
+/*
+ * Input actions (NRG_interactivity_input).
+ *
+ * An asset declares abstract controls such as "Interact" or "Walk" and never names a key or a
+ * device. The host reads the list, binds each action to what its platform offers, and reports
+ * the state of each action as it changes.
+ */
+
+typedef enum nrgltf_input_kind {
+    /** Pressed or released. */
+    NRGLTF_INPUT_BUTTON = 0,
+    /** One number in [-1, 1]. */
+    NRGLTF_INPUT_AXIS1D = 1,
+    /** Two numbers, each in [-1, 1]. */
+    NRGLTF_INPUT_AXIS2D = 2
+} nrgltf_input_kind;
+
+NRGLTF_API size_t nrgltf_asset_input_action_count(const nrgltf_asset* asset);
+
+/** The name to show the player in a binding screen, or NULL when out of range. */
+NRGLTF_API const char* nrgltf_asset_input_action_name(const nrgltf_asset* asset, size_t action);
+
+NRGLTF_API nrgltf_input_kind nrgltf_asset_input_action_kind(const nrgltf_asset* asset, size_t action);
+
+/**
+ * The conventional control the author has in mind ("confirm", "cancel", "menu", "next",
+ * "previous", "move" or "look"), or NULL when the action has none or is out of range.
+ */
+NRGLTF_API const char* nrgltf_asset_input_action_hint(const nrgltf_asset* asset, size_t action);
+
+/**
+ * Reports the state of an input action. Call it when the state changes, or every frame.
+ * `pressed` is whether the control is held; for an axis the host decides at what magnitude that
+ * is. `x` and `y` are the value: a button gives (1, 0) or (0, 0), an axis1d uses `x` alone.
+ * `controller` tells several players apart; pass 0 when there is one. A change of `pressed` runs
+ * the action's pressed or released events on the next tick.
+ */
+NRGLTF_API nrgltf_result nrgltf_runtime_set_input(nrgltf_runtime* runtime, size_t action, int controller, bool pressed, double x, double y);
+
 /*
  * The operations this version of the library knows the sockets of.
  */
