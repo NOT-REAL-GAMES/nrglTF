@@ -6,6 +6,7 @@
 
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <numbers>
 #include <random>
 #include <unordered_map>

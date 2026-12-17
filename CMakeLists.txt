@@ -5,6 +5,13 @@ option(NRGLTF_BUILD_TESTS "Build the nrglTF tests" ${PROJECT_IS_TOP_LEVEL})
 set(NRGLTF_CONFORMANCE_ASSETS_DIR "" CACHE PATH
     "A checkout of KhronosGroup/glTF-Test-Assets-Interactivity; adds the conformance test when set")
 
+if(EMSCRIPTEN)
+    # the library reports invalid files with C++ exceptions, which Emscripten leaves out unless asked
+    add_compile_options(-fwasm-exceptions)
+    # Emscripten's default stack of 64 KB is too little for graphs with long chains of flows
+    add_link_options(-fwasm-exceptions -sSTACK_SIZE=1MB)
+endif()
+
 include(FetchContent)
 # simdjson is the JSON parser of fastgltf too, so the package carries a single one
 FetchContent_Declare(simdjson
@@ -53,8 +60,34 @@ else()
     target_compile_options(nrgltf PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+if(EMSCRIPTEN)
+    # nrgltf.mjs + nrgltf.wasm: the whole C interface as an ES module for browsers and Node
+    file(STRINGS include/nrgltf/nrgltf.h nrgltf_api_lines REGEX "^NRGLTF_API ")
+    set(nrgltf_exports "_malloc,_free")
+    foreach(line IN LISTS nrgltf_api_lines)
+        string(REGEX MATCH "nrgltf_[a-z0-9_]+\\(" name "${line}")
+        string(REPLACE "(" "" name "${name}")
+        string(APPEND nrgltf_exports ",_${name}")
+    endforeach()
+    add_executable(nrgltf_wasm wasm/empty.c)
+    set_target_properties(nrgltf_wasm PROPERTIES OUTPUT_NAME nrgltf SUFFIX .mjs)
+    target_link_libraries(nrgltf_wasm PRIVATE nrgltf)
+    target_link_options(nrgltf_wasm PRIVATE
+        --no-entry
+        -sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=createNrgltf
+        -sENVIRONMENT=web,worker,node -sFILESYSTEM=0
+        -sALLOW_MEMORY_GROWTH=1 -sALLOW_TABLE_GROWTH=1
+        -sEXPORTED_FUNCTIONS=${nrgltf_exports}
+        -sEXPORTED_RUNTIME_METHODS=cwrap,ccall,addFunction,removeFunction,UTF8ToString,stringToNewUTF8,lengthBytesUTF8,getValue,setValue,HEAPU8,HEAPF64,HEAP32)
+endif()
+
 if(NRGLTF_BUILD_TESTS)
     enable_testing()
+    if(EMSCRIPTEN)
+        # the test programs read the Khronos assets from disk, which under Node needs the raw file system
+        add_link_options(-sNODERAWFS=1 -sALLOW_MEMORY_GROWTH=1)
+        add_test(NAME wasm_module COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm_module_test.mjs" "$<TARGET_FILE:nrgltf_wasm>")
+    endif()
     # the unit tests reach into the library, the other two use only the public C header
     if(NOT BUILD_SHARED_LIBS)
         add_executable(nrgltf_unit_tests tests/unit_tests.cpp)

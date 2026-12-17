@@ -23,7 +23,7 @@ the scene through the glTF Object Model (nodes, materials, lights, cameras, morp
 | `NRG_interactivity_input` | Runs. The host lists the asset's input actions, binds them, and reports their state with `nrgltf_runtime_set_input`; pressed and released events and `input/get` work. |
 | `NRG_interactivity_ui` | Runs. The host reads the string table and speakers, presents lines, choices and prompts through `nrgltf_runtime_set_ui_callbacks`, and answers with `nrgltf_runtime_dismiss_line` and `nrgltf_runtime_choose`; the runtime keeps the time limits. |
 | `NRG_interactivity_scene` | Runs. The host lists the linked assets, prepares and switches to them through `nrgltf_runtime_set_scene_callbacks`, and carries shared values to the next asset's runtime with `nrgltf_runtime_adopt_shared`. The runtime opens no files itself. |
-| WebAssembly build | Not started |
+| WebAssembly build | Builds with Emscripten to `nrgltf.mjs` + `nrgltf.wasm`, an ES module that exports the whole C interface. All tests, including the Khronos assets, pass under Node. A friendlier JavaScript wrapper and the authoring tool integration are next. |
 
 ## Building
 
@@ -47,6 +47,28 @@ cmake -S . -B build -DNRGLTF_CONFORMANCE_ASSETS_DIR=$PWD/glTF-Test-Assets-Intera
 ```
 
 Pass `-DBUILD_SHARED_LIBS=ON` for a shared library. simdjson is linked into it, so it is a single file.
+
+### WebAssembly
+
+With the [Emscripten SDK](https://emscripten.org/docs/getting_started/downloads.html) active (tested with 7.0.5):
+
+```sh
+emcmake cmake -S . -B build-wasm -DCMAKE_BUILD_TYPE=Release
+cmake --build build-wasm
+ctest --test-dir build-wasm
+```
+
+This gives `build-wasm/nrgltf.mjs` and `nrgltf.wasm`. The module runs in browsers, workers and Node and
+exports every function of the C header with a leading underscore, next to `_malloc`, `_free` and
+Emscripten's helpers for strings and callbacks:
+
+```js
+import createNrgltf from './nrgltf.mjs';
+const nrgltf = await createNrgltf();
+console.log(nrgltf.UTF8ToString(nrgltf._nrgltf_version_string()));
+```
+
+[`tests/wasm_module_test.mjs`](tests/wasm_module_test.mjs) loads an asset, runs it and receives an event this way.
 
 ## Using it
 
