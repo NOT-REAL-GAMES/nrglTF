@@ -93,8 +93,8 @@ std::mt19937& random_engine() {
 
 }  // namespace
 
-Runtime::Runtime(const Graph& graph, ObjectModel* objects, std::span<const Animation> animations)
-    : graph_(graph), objects_(objects), animations_(animations), playbacks_(animations.size()) {
+Runtime::Runtime(const Graph& graph, ObjectModel* objects, std::span<const Animation> animations, const UiData* ui)
+    : graph_(graph), objects_(objects), animations_(animations), playbacks_(animations.size()), ui_(ui) {
     static const std::unordered_map<std::string_view, Op> kOps = {
         {"math/switch", Op::MathSwitch}, {"math/quatFromAngles", Op::QuatFromAngles}, {"math/select", Op::MathSelect}, {"variable/get", Op::VariableGet},
         {"pointer/get", Op::PointerGet}, {"event/onStart", Op::OnStart}, {"event/onTick", Op::OnTick},
@@ -145,6 +145,12 @@ Runtime::Runtime(const Graph& graph, ObjectModel* objects, std::span<const Anima
                 zero.kind = TypeKind::Float2;
                 set_output(index, "value", zero);
             }
+            continue;
+        }
+        if (declaration.extension == "NRG_interactivity_ui") {
+            if (declaration.op == "ui/showLine") { state.op = Op::ShowLine; }
+            else if (declaration.op == "ui/showChoices") { state.op = Op::ShowChoices; set_output(index, "choice", Value::of_int(-1)); }
+            else if (declaration.op == "ui/showPrompt") { state.op = Op::ShowPrompt; state.counter = -1; }
             continue;
         }
         // any other operation of an extension is not run by this runtime; the specification makes it a no-op
@@ -256,6 +262,11 @@ Value Runtime::input(std::uint32_t node, std::string_view id) {
     return output(link.node, link.socket);
 }
 
+Value Runtime::input_or(std::uint32_t node, std::string_view id, const Value& fallback) {
+    const auto& inputs = graph_.nodes[node].inputs;
+    return std::ranges::find(inputs, id, &NodeInput::id) == inputs.end() ? fallback : input(node, id);
+}
+
 const Value& Runtime::output(std::uint32_t node, std::string_view socket) {
     NodeState& state = states_[node];
     const bool on_demand = state.op == Op::Pure || state.op == Op::MathSwitch || state.op == Op::MathSelect
@@ -350,7 +361,8 @@ bool Runtime::accepts_flow(std::uint32_t node, std::string_view socket) const {
         case Op::PointerSet: case Op::PointerInterpolate: case Op::AnimationStart: case Op::AnimationStop: case Op::AnimationStopAt:
             return socket == "in";
         case Op::DoN: case Op::MultiGate: case Op::Throttle: return socket == "in" || socket == "reset";
-        case Op::SetDelay: return socket == "in" || socket == "cancel";
+        case Op::SetDelay: case Op::ShowLine: case Op::ShowChoices: return socket == "in" || socket == "cancel";
+        case Op::ShowPrompt: return socket == "in" || socket == "hide";
         case Op::WaitAll: {
             if (socket == "reset") { return true; }
             for (std::int64_t i = 0; i < state.counter; ++i) { if (socket == std::to_string(i)) { return true; } }
@@ -427,6 +439,88 @@ void Runtime::activate(std::uint32_t node, std::string_view socket, std::span<co
             state.last_call = time_;
             fire(node, "out");
             break;
+
+        case Op::ShowLine: {
+            if (socket == "cancel") {
+                if (line_ && line_->node == node) {
+                    line_.reset();
+                    if (ui_host != nullptr && ui_host->hide_line) { ui_host->hide_line(); }
+                }
+                break;
+            }
+            LineRequest request;
+            request.text = input_or(node, "text", Value::of_int(-1)).as_int();
+            request.speaker = input_or(node, "speaker", Value::of_int(-1)).as_int();
+            const double duration = input(node, "duration").as_float();
+            const bool speaker_known = request.speaker == -1
+                || (ui_ != nullptr && request.speaker >= 0 && static_cast<std::size_t>(request.speaker) < ui_->speakers.size());
+            if (ui_host == nullptr || !ui_host->show_line || !valid_string(request.text) || !speaker_known) { fire(node, "err"); break; }
+            // NaN and non-positive durations mean until the player dismisses the line
+            request.duration = duration > 0 ? duration : 0;
+            // a line on show is replaced, and its `done` never follows
+            line_ = UiRequest{node, request.duration > 0 ? time_ + request.duration : std::numeric_limits<double>::infinity()};
+            ui_host->show_line(request);
+            fire(node, "out");
+            break;
+        }
+
+        case Op::ShowChoices: {
+            if (socket == "cancel") {
+                if (choices_ && choices_->node == node) {
+                    choices_.reset();
+                    if (ui_host != nullptr && ui_host->hide_choices) { ui_host->hide_choices(); }
+                }
+                break;
+            }
+            ChoicesRequest request;
+            request.prompt = input_or(node, "prompt", Value::of_int(-1)).as_int();
+            bool valid = request.prompt == -1 || valid_string(request.prompt), any = false;
+            UiRequest asked{node, 0};
+            for (int slot = 0; slot < 4; ++slot) {
+                request.text[slot] = input_or(node, std::format("text{}", slot), Value::of_int(-1)).as_int();
+                // an empty slot is never enabled, whatever its socket says
+                request.enabled[slot] = request.text[slot] != -1 && input_or(node, std::format("enabled{}", slot), Value::of_bool(true)).as_bool();
+                valid = valid && (request.text[slot] == -1 || valid_string(request.text[slot]));
+                asked.pickable[slot] = request.enabled[slot];
+                any = any || request.enabled[slot];
+            }
+            if (ui_host == nullptr || !ui_host->show_choices || !valid || !any) { fire(node, "err"); break; }
+            const double timeout = input(node, "timeout").as_float();
+            request.timeout = timeout > 0 ? timeout : 0;
+            asked.deadline = request.timeout > 0 ? time_ + request.timeout : std::numeric_limits<double>::infinity();
+            choices_ = asked;
+            set_output(node, "choice", Value::of_int(-1));
+            ui_host->show_choices(request);
+            fire(node, "out");
+            break;
+        }
+
+        case Op::ShowPrompt: {
+            if (socket == "hide") {
+                if (state.counter >= 0) {
+                    if (ui_host != nullptr && ui_host->hide_prompt) { ui_host->hide_prompt(static_cast<int>(state.counter)); }
+                    state.counter = -1;
+                }
+                break;
+            }
+            const Value target = input(node, "node");
+            const int text = input_or(node, "text", Value::of_int(-1)).as_int(), action = input_or(node, "action", Value::of_int(-1)).as_int();
+            // the ref must name a node of the scene
+            constexpr std::string_view nodes = "/nodes/";
+            std::int64_t scene_node = -1;
+            if (target.pointer && target.pointer->starts_with(nodes) && objects_ != nullptr && objects_->get(*target.pointer)) {
+                const std::string digits = target.pointer->substr(nodes.size());
+                if (!digits.empty() && digits.size() <= 9 && std::ranges::all_of(digits, [](char c) { return c >= '0' && c <= '9'; })) { scene_node = std::stol(digits); }
+            }
+            const bool action_known = action == -1 || (action >= 0 && static_cast<std::size_t>(action) < input_now_.size());
+            if (ui_host == nullptr || !ui_host->show_prompt || scene_node < 0 || !valid_string(text) || !action_known) { fire(node, "err"); break; }
+            // moving the prompt to another node takes it off the one it was on
+            if (state.counter >= 0 && state.counter != scene_node && ui_host->hide_prompt) { ui_host->hide_prompt(static_cast<int>(state.counter)); }
+            state.counter = scene_node;
+            ui_host->show_prompt(static_cast<int>(scene_node), text, action);
+            fire(node, "out");
+            break;
+        }
 
         case Op::InputPressed: case Op::InputReleased:
             // the values of this press or release came with the queued event
@@ -742,6 +836,39 @@ bool Runtime::send_event(std::string_view id, std::span<const EventArgument> arg
     return true;
 }
 
+bool Runtime::dismiss_line() {
+    if (!line_) { return false; }
+    const std::uint32_t node = line_->node;
+    line_.reset();
+    queue_flow(node, "done");
+    return true;
+}
+
+bool Runtime::choose(int option) {
+    if (!choices_ || option < 0 || option >= 4 || !choices_->pickable[option]) { return false; }
+    const std::uint32_t node = choices_->node;
+    choices_.reset();
+    set_output(node, "choice", Value::of_int(option));
+    queue_flow(node, "chosen");
+    return true;
+}
+
+void Runtime::advance_ui() {
+    if (line_ && time_ >= line_->deadline) {
+        const std::uint32_t node = line_->node;
+        line_.reset();
+        if (ui_host != nullptr && ui_host->hide_line) { ui_host->hide_line(); }
+        queue_flow(node, "done");
+    }
+    if (choices_ && time_ >= choices_->deadline) {
+        const std::uint32_t node = choices_->node;
+        choices_.reset();
+        set_output(node, "choice", Value::of_int(-1));
+        if (ui_host != nullptr && ui_host->hide_choices) { ui_host->hide_choices(); }
+        queue_flow(node, "timeout");
+    }
+}
+
 bool Runtime::input_enabled(std::size_t action) const {
     const auto enabled = objects_ != nullptr ? objects_->get(std::format("/extensions/NRG_interactivity_input/actions/{}/enabled", action)) : std::nullopt;
     return enabled && enabled->as_bool();
@@ -833,6 +960,14 @@ void Runtime::advance_animations() {
 }
 
 std::optional<Value> Runtime::own_property(std::string_view pointer) const {
+    constexpr std::string_view ui_prefix = "/extensions/NRG_interactivity_ui/";
+    if (pointer.starts_with(ui_prefix) && ui_ != nullptr) {
+        const std::string_view name = pointer.substr(ui_prefix.size());
+        if (name == "locale") { return Value::of_int(locale); }
+        if (name == "lineActive") { return Value::of_bool(line_.has_value()); }
+        if (name == "choicesActive") { return Value::of_bool(choices_.has_value()); }
+        return std::nullopt;
+    }
     constexpr std::string_view animations = "/animations/";
     if (pointer.starts_with(animations)) {
         const std::string_view rest = pointer.substr(animations.size());
@@ -938,6 +1073,8 @@ void Runtime::tick(double delta_seconds) {
         cancel_delay(id);
         queue_flow(node, "done");
     }
+
+    advance_ui();
 
     // input/get reads one state for the whole tick
     input_frame_ = input_now_;

@@ -28,12 +28,16 @@ struct nrgltf_asset {
     nrgltf::SceneData scene;
     std::vector<nrgltf::Animation> animations;
     std::vector<nrgltf::InputAction> input_actions;
+    nrgltf::UiData ui;
 };
 
 struct nrgltf_runtime {
-    explicit nrgltf_runtime(const nrgltf_asset& asset) : objects(asset.scene), runtime(asset.graph, &objects, asset.animations) {}
+    explicit nrgltf_runtime(const nrgltf_asset& asset) : objects(asset.scene), runtime(asset.graph, &objects, asset.animations, &asset.ui), locale_count(asset.ui.locales.size()) {}
     nrgltf::Scene objects;
     nrgltf::Runtime runtime;
+    std::size_t locale_count;
+    nrgltf::UiHost ui_host;
+    nrgltf_ui_callbacks ui_callbacks{};
     nrgltf_event_callback event_callback = nullptr;
     void* event_user = nullptr;
     nrgltf_log_callback log_callback = nullptr;
@@ -91,6 +95,7 @@ nrgltf_result load_asset(const void* data, size_t size, nrgltf_asset** asset, co
             extension = nrgltf::find_interactivity_extension(json);
             loaded->scene = nrgltf::read_scene(json);
             loaded->input_actions = nrgltf::read_input_actions(json);
+            loaded->ui = nrgltf::read_ui(json);
             loaded->animations = nrgltf::read_animations(json, nrgltf::glb_binary_of(bytes), load_buffer);
         } catch (const std::invalid_argument&) {
             return NRGLTF_ERROR_NOT_GLTF;
@@ -385,6 +390,86 @@ nrgltf_result nrgltf_runtime_set_input(nrgltf_runtime* runtime, size_t action, i
     } catch (...) {
         return NRGLTF_ERROR_INTERNAL;
     }
+}
+
+size_t nrgltf_asset_locale_count(const nrgltf_asset* asset) { return asset != nullptr ? asset->ui.locales.size() : 0; }
+
+const char* nrgltf_asset_locale(const nrgltf_asset* asset, size_t locale) {
+    return asset != nullptr && locale < asset->ui.locales.size() ? asset->ui.locales[locale].c_str() : nullptr;
+}
+
+size_t nrgltf_asset_string_count(const nrgltf_asset* asset) { return asset != nullptr ? asset->ui.strings.size() : 0; }
+
+const char* nrgltf_asset_string(const nrgltf_asset* asset, size_t string, size_t locale) {
+    if (asset == nullptr || string >= asset->ui.strings.size()) { return nullptr; }
+    const std::vector<std::string>& texts = asset->ui.strings[string];
+    if (texts.empty()) { return ""; }
+    // a text that is missing in the asked locale, or a locale the asset does not have, falls back to the first
+    return locale < texts.size() && !texts[locale].empty() ? texts[locale].c_str() : texts.front().c_str();
+}
+
+size_t nrgltf_asset_speaker_count(const nrgltf_asset* asset) { return asset != nullptr ? asset->ui.speakers.size() : 0; }
+
+int nrgltf_asset_speaker_name(const nrgltf_asset* asset, size_t speaker) {
+    return asset != nullptr && speaker < asset->ui.speakers.size() ? asset->ui.speakers[speaker].name : -1;
+}
+
+int nrgltf_asset_speaker_node(const nrgltf_asset* asset, size_t speaker) {
+    return asset != nullptr && speaker < asset->ui.speakers.size() ? asset->ui.speakers[speaker].node : -1;
+}
+
+void nrgltf_runtime_set_ui_callbacks(nrgltf_runtime* runtime, const nrgltf_ui_callbacks* callbacks) {
+    if (runtime == nullptr) { return; }
+    runtime->ui_callbacks = callbacks != nullptr ? *callbacks : nrgltf_ui_callbacks{};
+    nrgltf_runtime* self = runtime;
+    const nrgltf_ui_callbacks& given = runtime->ui_callbacks;
+    nrgltf::UiHost host;
+    // a missing function stays empty, which the runtime reads as "cannot be shown"
+    if (given.show_line != nullptr) {
+        host.show_line = [self](const nrgltf::LineRequest& request) {
+            const nrgltf_line line = {request.text, request.speaker, request.duration};
+            self->ui_callbacks.show_line(self->ui_callbacks.user, &line);
+        };
+    }
+    if (given.hide_line != nullptr) { host.hide_line = [self] { self->ui_callbacks.hide_line(self->ui_callbacks.user); }; }
+    if (given.show_choices != nullptr) {
+        host.show_choices = [self](const nrgltf::ChoicesRequest& request) {
+            nrgltf_choices choices{};
+            choices.prompt = request.prompt;
+            for (int slot = 0; slot < 4; ++slot) { choices.text[slot] = request.text[slot]; choices.enabled[slot] = request.enabled[slot]; }
+            choices.timeout = request.timeout;
+            self->ui_callbacks.show_choices(self->ui_callbacks.user, &choices);
+        };
+    }
+    if (given.hide_choices != nullptr) { host.hide_choices = [self] { self->ui_callbacks.hide_choices(self->ui_callbacks.user); }; }
+    if (given.show_prompt != nullptr) {
+        host.show_prompt = [self](int node, int text, int action) { self->ui_callbacks.show_prompt(self->ui_callbacks.user, node, text, action); };
+    }
+    if (given.hide_prompt != nullptr) { host.hide_prompt = [self](int node) { self->ui_callbacks.hide_prompt(self->ui_callbacks.user, node); }; }
+    runtime->ui_host = std::move(host);
+    runtime->runtime.ui_host = callbacks != nullptr ? &runtime->ui_host : nullptr;
+}
+
+nrgltf_result nrgltf_runtime_dismiss_line(nrgltf_runtime* runtime) {
+    if (runtime == nullptr) { return NRGLTF_ERROR_INVALID_ARGUMENT; }
+    try {
+        return runtime->runtime.dismiss_line() ? NRGLTF_SUCCESS : NRGLTF_ERROR_INVALID_ARGUMENT;
+    } catch (...) {
+        return NRGLTF_ERROR_OUT_OF_MEMORY;
+    }
+}
+
+nrgltf_result nrgltf_runtime_choose(nrgltf_runtime* runtime, int option) {
+    if (runtime == nullptr) { return NRGLTF_ERROR_INVALID_ARGUMENT; }
+    try {
+        return runtime->runtime.choose(option) ? NRGLTF_SUCCESS : NRGLTF_ERROR_INVALID_ARGUMENT;
+    } catch (...) {
+        return NRGLTF_ERROR_OUT_OF_MEMORY;
+    }
+}
+
+void nrgltf_runtime_set_locale(nrgltf_runtime* runtime, size_t locale) {
+    if (runtime != nullptr && locale < runtime->locale_count) { runtime->runtime.locale = static_cast<int>(locale); }
 }
 
 size_t nrgltf_operation_count(void) { return nrgltf::operations().size(); }

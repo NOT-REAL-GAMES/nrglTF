@@ -19,4 +19,22 @@ struct InputAction {
 /** The actions of `extensions.NRG_interactivity_input`, one per entry so that indices match the file. */
 std::vector<InputAction> read_input_actions(std::string_view gltf_json);
 
+/** The text of an asset and who says it (NRG_interactivity_ui). */
+struct UiData {
+    struct Speaker {
+        /** String index of the name, or -1. */
+        int name = -1;
+        /** The glTF node the speaker is, or -1. */
+        int node = -1;
+    };
+    /** BCP 47 language tags. */
+    std::vector<std::string> locales;
+    /** One entry per string, holding its text in each locale, in the order of `locales`. */
+    std::vector<std::vector<std::string>> strings;
+    std::vector<Speaker> speakers;
+};
+
+/** The contents of `extensions.NRG_interactivity_ui`; empty when the asset has none. */
+UiData read_ui(std::string_view gltf_json);
+
 }  // namespace nrgltf
